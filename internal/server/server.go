@@ -1,0 +1,293 @@
+// Package server exposes only a same-origin loopback HTTP interface.
+package server
+
+import (
+	"bytes"
+	"encoding/json"
+	"io"
+	"io/fs"
+	"mime"
+	"net"
+	"net/http"
+	"os"
+	"path"
+	"regexp"
+	"strconv"
+	"strings"
+	"unicode/utf8"
+
+	"github.com/yanamianna0501/codex-account-manager/internal/dispatch"
+	"github.com/yanamianna0501/codex-account-manager/internal/paths"
+	"github.com/yanamianna0501/codex-account-manager/internal/service"
+	"github.com/yanamianna0501/codex-account-manager/internal/wire"
+)
+
+type M = wire.Object
+
+const MaxBody = 2 << 20
+
+type Handler struct {
+	Service *service.Service
+	Static  fs.FS
+	Port    int
+}
+
+func Listen(host string, port int) (net.Listener, error) {
+	if host != "127.0.0.1" {
+		return nil, wire.Bad("仅支持绑定 127.0.0.1")
+	}
+	return net.Listen("tcp4", net.JoinHostPort(host, strconv.Itoa(port)))
+}
+
+func (h Handler) authorize(r *http.Request) error {
+	suffix := ""
+	if h.Port != 80 {
+		suffix = ":" + strconv.Itoa(h.Port)
+	}
+	host := strings.ToLower(r.Host)
+	if host != "127.0.0.1"+suffix && host != "localhost"+suffix || len(r.Header.Values("Host")) > 0 || r.URL.IsAbs() {
+		return wire.Deny("仅允许本机访问，Host 无效")
+	}
+	origins := r.Header.Values("Origin")
+	if (r.Method != "HEAD" && r.Method != "GET" || len(origins) > 0) && (len(origins) != 1 || origins[0] != "http://"+host) {
+		return wire.Deny("拒绝跨站请求，Origin 无效")
+	}
+	for _, v := range r.Header.Values("Sec-Fetch-Site") {
+		if v == "cross-site" || v == "same-site" {
+			return wire.Deny("拒绝跨站请求")
+		}
+	}
+	return nil
+}
+
+func readBody(r *http.Request) (M, error) {
+	if len(r.TransferEncoding) > 0 || len(r.Header.Values("Content-Length")) > 1 {
+		return nil, wire.Bad("无效请求长度")
+	}
+	if r.ContentLength < 0 || r.ContentLength > MaxBody {
+		return nil, wire.Bad("请求过大，最多 2 MiB")
+	}
+	if r.ContentLength == 0 {
+		return M{}, nil
+	}
+	if media, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type")); media != "application/json" {
+		return nil, wire.Bad("请使用 JSON 请求")
+	}
+	raw, e := io.ReadAll(io.LimitReader(r.Body, MaxBody+1))
+	if e != nil || len(raw) > MaxBody || !utf8.Valid(raw) {
+		return nil, wire.Bad("无效请求长度")
+	}
+	var data any
+	if e = wire.Decode(bytes.NewReader(raw), &data); e != nil {
+		return nil, e
+	}
+	body := wire.Obj(data)
+	if body == nil {
+		return nil, wire.Bad("需要 JSON 对象")
+	}
+	wire.OrderField(body, "changes", raw)
+	return body, nil
+}
+
+func send(w http.ResponseWriter, r *http.Request, status int, content string, data []byte) {
+	hdr := w.Header()
+	hdr.Set("Content-Type", content+"; charset=utf-8")
+	hdr.Set("Content-Length", strconv.Itoa(len(data)))
+	hdr.Set("Cache-Control", "no-store, no-cache, must-revalidate")
+	hdr.Set("X-Content-Type-Options", "nosniff")
+	hdr.Set("Referrer-Policy", "no-referrer")
+	hdr.Set("Cross-Origin-Resource-Policy", "same-origin")
+	hdr.Set("X-Frame-Options", "DENY")
+	hdr.Set("Content-Security-Policy", "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'")
+	w.WriteHeader(status)
+	if r.Method != "HEAD" {
+		w.Write(data)
+	}
+}
+
+var asset = regexp.MustCompile(`^/(index\.html|styles\.css|mark\.svg|js/[a-z0-9_-]+\.js)$`)
+var types = map[string]string{".js": "text/javascript", ".css": "text/css", ".svg": "image/svg+xml", ".html": "text/html"}
+
+func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	result, status, e := h.route(w, r)
+	if e != nil {
+		code, msg := wire.Public(e)
+		status = code
+		result = M{"error": msg}
+	}
+	if status == 0 {
+		return
+	}
+	if result == nil {
+		result = M{"ok": true}
+	}
+	data, e := json.Marshal(result)
+	if e != nil {
+		status = 500
+		data = []byte(`{"error":"内部错误，请检查本地服务"}`)
+	}
+	send(w, r, status, "application/json", data)
+}
+
+func (h Handler) route(w http.ResponseWriter, r *http.Request) (M, int, error) {
+	if e := h.authorize(r); e != nil {
+		return nil, 0, e
+	}
+	method, url := r.Method, r.URL.Path
+	if method == "HEAD" {
+		method = "GET"
+	}
+	if !strings.HasPrefix(url, "/api/") {
+		if url == "/" {
+			url = "/index.html"
+		}
+		if method != "GET" || !asset.MatchString(url) {
+			return nil, 0, os.ErrNotExist
+		}
+		raw, e := fs.ReadFile(h.Static, "static"+url)
+		if e != nil {
+			return nil, 0, e
+		}
+		send(w, r, 200, types[path.Ext(url)], raw)
+		return nil, 0, nil
+	}
+	body := M{}
+	var e error
+	if method != "GET" {
+		body, e = readBody(r)
+		if e != nil {
+			return nil, 0, e
+		}
+	}
+	refresh := r.URL.Query()["refresh"]
+	result, e := h.api(method, url, body, len(refresh) == 1 && refresh[0] == "1")
+	if e == nil && url == "/api/config/batch-quick" && len(result["updated"].([]M)) == 0 {
+		return result, 400, nil
+	}
+	return result, 200, e
+}
+
+func flag(m M, k string, def bool) (bool, error) {
+	if v, ok := m[k]; ok {
+		if b, ok := v.(bool); ok {
+			return b, nil
+		}
+		return false, wire.Bad("开关参数应为布尔值")
+	}
+	return def, nil
+}
+
+func value(m M, k, def string) string {
+	if v, ok := m[k]; ok {
+		return wire.Str(v)
+	}
+	return def
+}
+
+var session = regexp.MustCompile(`^/api/login-sessions/([\w-]+)(/cancel)?$`)
+
+func (h Handler) api(method, url string, b M, refresh bool) (M, error) {
+	svc := h.Service
+	st := svc.State
+	switch method + " " + url {
+	case "GET /api/health":
+		return M{"ok": true, "service": "codex-account-manager", "pid": os.Getpid()}, nil
+	case "GET /api/overview":
+		return svc.Overview(refresh, "", false)
+	case "GET /api/auto-balance":
+		return svc.Balance(), nil
+	case "PUT /api/auto-balance":
+		now, e := flag(b, "runNow", false)
+		if e != nil {
+			return nil, e
+		}
+		delete(b, "runNow")
+		return svc.UpdateBalance(b, now)
+	case "POST /api/auto-balance/run":
+		return svc.RunBalance()
+	case "POST /api/config/batch-quick/preview":
+		return svc.Batch(b, true)
+	case "POST /api/config/batch-quick":
+		return svc.Batch(b, false)
+	case "POST /api/slots":
+		fast, e := flag(b, "fast", false)
+		if e != nil {
+			return nil, e
+		}
+		links, e := flag(b, "linkShared", true)
+		if e != nil {
+			return nil, e
+		}
+		return st.Init(wire.Str(b["slot"]), value(b, "model", "gpt-6.3-astra"), value(b, "effort", "max"), fast, links)
+	case "PUT /api/priority":
+		list, e := dispatch.Names(b["slots"])
+		if e != nil {
+			return nil, e
+		}
+		return nil, st.SavePriority(list, nil)
+	case "POST /api/routing/auto":
+		clear, e := flag(b, "clearCooldowns", true)
+		if e != nil {
+			return nil, e
+		}
+		return nil, st.Reset(clear)
+	}
+	if m := session.FindStringSubmatch(url); m != nil {
+		if method == "GET" && m[2] == "" {
+			return svc.Logins.Get(m[1])
+		}
+		if method == "POST" && m[2] != "" {
+			return svc.Logins.Cancel(m[1])
+		}
+	}
+	rest, ok := strings.CutPrefix(url, "/api/slots/")
+	if !ok || rest == "" {
+		return nil, os.ErrNotExist
+	}
+	slot, action, slash := strings.Cut(rest, "/")
+	if e := paths.Validate(slot); e != nil {
+		return nil, e
+	}
+	if method == "DELETE" && !slash {
+		backups, e := flag(b, "deleteBackups", false)
+		if e != nil {
+			return nil, e
+		}
+		logout, e := flag(b, "autoLogout", false)
+		if e != nil {
+			return nil, e
+		}
+		return svc.Delete(slot, wire.Str(b["confirmSlot"]), backups, logout)
+	}
+	switch method + " " + action {
+	case "POST rename":
+		return svc.Rename(slot, wire.Str(b["newSlot"]))
+	case "POST activate-default":
+		restart, e := flag(b, "restartDaemon", false)
+		if e != nil {
+			return nil, e
+		}
+		return svc.Activate(slot, value(b, "mode", "swap"), restart)
+	case "POST login/start":
+		return svc.Login(slot, value(b, "mode", "chatgpt"))
+	case "POST logout":
+		return nil, svc.Logout(slot)
+	case "POST refresh":
+		automatic, e := flag(b, "automatic", false)
+		if e != nil {
+			return nil, e
+		}
+		return svc.Overview(true, slot, automatic)
+	case "POST pin":
+		return nil, st.Pin(slot)
+	case "POST enable", "POST disable":
+		return st.SetDisabled(slot, action == "disable")
+	case "POST cooldown/clear":
+		return nil, st.Clear(slot)
+	case "GET config":
+		return svc.ConfigOp(slot, "get", b)
+	case "PUT config/quick", "PUT config/raw", "POST config/restore":
+		return svc.ConfigOp(slot, strings.TrimPrefix(action, "config/"), b)
+	}
+	return nil, os.ErrNotExist
+}

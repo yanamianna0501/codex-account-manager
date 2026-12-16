@@ -1,38 +1,31 @@
 name: CI
+on: [push, pull_request]
 
-on:
-  push:
-    branches: [main]
-  pull_request:
+permissions:
+  contents: read
 
 jobs:
   test:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-
-      - name: Set up Python 3.12
-        uses: actions/setup-python@v5
+      - uses: actions/setup-go@v5
         with:
-          python-version: "3.12"
-
-      - name: Set up Node.js
-        uses: actions/setup-node@v4
+          go-version: '1.24.x'
+      - uses: actions/setup-node@v4
         with:
-          node-version: "22"
-
-      - name: Syntax & bytecode checks
+          node-version: '22'
+      - run: go vet ./...
+      - run: go test -race -count=1 ./...
+      - name: Check JavaScript and frontend behavior
+        shell: bash
         run: |
-          python3 -m py_compile app.py codex_manager/*.py
-          for f in static/js/*.js; do node --check "$f"; done
-          sh -n start.sh
-
-      - name: Python unit tests
-        run: python3 -W error -m unittest discover -s tests -v
-
-      - name: Frontend unit tests
-        run: node tests/frontend.mjs
+          for f in static/js/*.js; do node --check "$f" || exit 1; done
+          node tests/frontend.mjs
+      - name: Cross-compile all six targets
+        if: runner.os == 'Linux'
+        run: make cross-build

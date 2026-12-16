@@ -1,3 +1,5 @@
-__pycache__/
-*.py[cod]
+/codex-account-manager
+/codex-account-manager.exe
+/dist/
+coverage.out
 .DS_Store

@@ -1,0 +1,469 @@
+package server_test
+
+import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/yanamianna0501/codex-account-manager/internal/paths"
+	"github.com/yanamianna0501/codex-account-manager/internal/server"
+	"github.com/yanamianna0501/codex-account-manager/internal/service"
+	. "github.com/yanamianna0501/codex-account-manager/internal/testkit"
+	"github.com/yanamianna0501/codex-account-manager/internal/wire"
+)
+
+func TestMain(m *testing.M) { TestHelperProcess(); os.Exit(m.Run()) }
+
+const host = "127.0.0.1:4319"
+
+type client struct {
+	t *testing.T
+	h server.Handler
+	p paths.Paths
+}
+
+func setup(t *testing.T) client {
+	t.Helper()
+	p := Home(t)
+	s := service.New(p)
+	t.Cleanup(s.Close)
+	return client{t, server.Handler{Service: s, Static: os.DirFS("../.."), Port: 4319}, p}
+}
+
+func request(method, url, body string) *http.Request {
+	r := httptest.NewRequest(method, url, strings.NewReader(body))
+	r.Host = host
+	r.Header.Set("Content-Type", "application/json")
+	if method != "GET" && method != "HEAD" {
+		r.Header.Set("Origin", "http://"+host)
+	}
+	return r
+}
+
+func (c client) send(r *http.Request, status int) *httptest.ResponseRecorder {
+	c.t.Helper()
+	w := httptest.NewRecorder()
+	c.h.ServeHTTP(w, r)
+	if w.Code != status {
+		c.t.Fatalf("%s %s got %d, want %d. %s", r.Method, r.URL.Path, w.Code, status, w.Body)
+	}
+	Equal(c.t, strings.Contains(w.Header().Get("Cache-Control"), "no-store"), true)
+	Equal(c.t, w.Header().Get("X-Frame-Options"), "DENY")
+	Equal(c.t, w.Header().Get("Access-Control-Allow-Origin"), "")
+	return w
+}
+
+func (c client) call(method, url string, b any, status int) M {
+	c.t.Helper()
+	raw := ""
+	if b != nil {
+		v, e := json.Marshal(b)
+		Must(c.t, e)
+		raw = string(v)
+	}
+	w := c.send(request(method, "/api/"+url, raw), status)
+	var data M
+	Must(c.t, json.Unmarshal(w.Body.Bytes(), &data))
+	return data
+}
+
+func (c client) get(url string) M         { c.t.Helper(); return c.call("GET", url, nil, 200) }
+func (c client) post(url string, b any) M { c.t.Helper(); return c.call("POST", url, b, 200) }
+func TestLoopbackHostOrigin(t *testing.T) {
+	c := setup(t)
+	_, e := server.Listen("0.0.0.0", 0)
+	Code(t, e, 400)
+	for _, method := range []string{"POST", "PUT", "PATCH", "DELETE"} {
+		for _, origin := range []string{"", "null", "http://outside.invalid", "http://127.0.0.1:1", "http://localhost:4319"} {
+			r := request(method, "/api/routing/auto", "{}")
+			r.Header.Del("Origin")
+			if origin != "" {
+				r.Header.Set("Origin", origin)
+			}
+			c.send(r, 403)
+		}
+	}
+	for _, bad := range []string{"127.0.0.1.evil.invalid", "127.0.0.1", "localhost:123", "outside.invalid", ""} {
+		r := request("GET", "/api/health", "")
+		r.Host = bad
+		c.send(r, 403)
+	}
+	for _, bad := range []string{"same-site", "cross-site"} {
+		r := request("GET", "/api/health", "")
+		r.Header.Set("Sec-Fetch-Site", bad)
+		c.send(r, 403)
+	}
+	r := request("POST", "/api/routing/auto", "{}")
+	r.Header.Add("Origin", "http://"+host)
+	c.send(r, 403)
+	r = request("GET", "/api/health", "")
+	r.Host = "localhost:4319"
+	c.send(r, 200)
+	Equal(t, c.get("health")["service"], "codex-account-manager")
+}
+
+func TestCSRFSensitiveMutations(t *testing.T) {
+	c := setup(t)
+	for _, endpoint := range []string{
+		"slots/acc2",
+		"slots/acc2/rename",
+		"slots/acc2/activate-default",
+		"auto-balance",
+		"auto-balance/run",
+		"config/batch-quick",
+		"config/batch-quick/preview",
+		"slots/acc1/login/start",
+		"slots/acc1/logout",
+	} {
+		method := "POST"
+		if endpoint == "slots/acc2" {
+			method = "DELETE"
+		} else if endpoint == "auto-balance" {
+			method = "PUT"
+		}
+		r := request(method, "/api/"+endpoint, "{}")
+		r.Header.Set("Origin", "null")
+		c.send(r, 403)
+		r.Header.Set("Origin", "http://"+host)
+		r.Header.Set("Sec-Fetch-Site", "cross-site")
+		c.send(r, 403)
+	}
+	Equal(t, paths.Exists(c.p.Slot("acc2")), true)
+}
+
+func TestBodyValidation(t *testing.T) {
+	c := setup(t)
+	req := func(body string) *http.Request { return request("POST", "/api/routing/auto", body) }
+	for _, raw := range []string{"null", "[]", "1", "{", "{}{}", "{}\xff", `{"clearCooldowns":null}`} {
+		c.send(req(raw), 400)
+	}
+	r := req("{}")
+	r.Header.Set("Content-Type", "text/plain")
+	c.send(r, 400)
+	r = req("{}")
+	r.TransferEncoding = []string{"chunked"}
+	c.send(r, 400)
+	r = req("{}")
+	r.Header["Content-Length"] = []string{"2", "2"}
+	c.send(r, 400)
+	c.send(req("{}"+strings.Repeat(" ", server.MaxBody-2)), 200)
+	c.send(req("{}"+strings.Repeat(" ", server.MaxBody-1)), 400)
+}
+
+func TestStaticAndTraversal(t *testing.T) {
+	c := setup(t)
+	for url, want := range map[string]string{"/": "账号管理", "/js/app.js": "render", "/styles.css": "{", "/mark.svg": "svg"} {
+		w := c.send(request("GET", url, ""), 200)
+		Equal(t, strings.Contains(w.Body.String(), want), true)
+		head := c.send(request("HEAD", url, ""), 200)
+		Equal(t, head.Body.Len(), 0)
+		Equal(t, head.Header().Get("Content-Length"), w.Header().Get("Content-Length"))
+	}
+	for _, url := range []string{
+		"/../app.py",
+		"/auth-backups/",
+		"/js/../../auth-backups/x",
+		"/api/auth-backups/x",
+		"/js/unknown.js",
+		"/api/unknown",
+		"/api/slots/acc1/config/secret",
+	} {
+		c.send(request("GET", url, ""), 404)
+	}
+	c.call("GET", "slots/..%2fetc/config", nil, 400)
+	c.call("PATCH", "priority", M{}, 404)
+}
+
+func TestRoutingAndConfig(t *testing.T) {
+	c := setup(t)
+	c.post("slots", M{"slot": "new", "fast": true, "linkShared": false})
+	c.call("POST", "slots", M{"slot": "new"}, 409)
+	c.call("POST", "slots", M{"slot": "../other"}, 400)
+	c.call("PUT", "priority", M{"slots": []string{"new", "acc2"}}, 200)
+	c.post("slots/acc1/pin", nil)
+	Equal(t, c.get("overview")["preferred"], "acc1")
+	c.post("routing/auto", M{"clearCooldowns": false})
+	Equal(t, c.get("overview")["order"].([]any)[0], "new")
+	for _, action := range []string{"disable", "enable", "cooldown/clear"} {
+		c.post("slots/new/"+action, nil)
+	}
+	path := "slots/new/config"
+	cfg := c.get(path)
+	Equal(t, wire.Obj(cfg["quick"])["service_tier"], "priority")
+	c.call("PUT", path+"/raw", M{"raw": "["}, 400)
+	data := c.call("PUT", path+"/quick", M{"changes": M{"service_tier": nil}}, 200)
+	c.call("PUT", path+"/raw", M{"raw": "", "revision": cfg["revision"]}, 409)
+	c.call("PUT", path+"/raw", M{"raw": "model='x'"}, 200)
+	c.call("POST", path+"/restore", M{"filename": "../a"}, 400)
+	restored := c.post(path+"/restore", M{"filename": data["backups"].([]any)[0]})
+	Equal(t, restored["raw"], cfg["raw"])
+}
+
+func TestBatchPreviewPartialConflict(t *testing.T) {
+	c := setup(t)
+	path := "config/batch-quick"
+	a := filepath.Join(c.p.Slot("acc1"), "config.toml")
+	b := filepath.Join(c.p.Slot("acc2"), "config.toml")
+	raw := "model = \"old\" # keep\nservice_tier = \"priority\"\n[plugins]\nx = true\n"
+	Write(t, a, raw)
+	Write(t, b, `model="new"`)
+	body := M{"slots": []string{"acc1", "acc2", "acc3", "acc1"}, "changes": M{"model": "new", "service_tier": ""}}
+	items := c.post(path+"/preview", body)["items"].([]any)
+	Equal(t, len(items), 3)
+	Equal(t, wire.Obj(items[0])["revision"], wire.Hash(raw))
+	Equal(t, wire.Obj(items[1])["changed"], false)
+	Equal(t, wire.Obj(items[1])["diffs"], []any{})
+	Equal(t, Text(t, a), raw)
+	Equal(t, paths.Exists(c.p.Manager), false)
+	Write(t, a, raw+"# concurrent edit")
+	rev := M{}
+	for _, v := range items {
+		m := wire.Obj(v)
+		rev[wire.Str(m["slot"])] = m["revision"]
+	}
+	body["revisions"] = rev
+	applied := c.post(path, body)
+	Equal(t, len(applied["updated"].([]any)), 2)
+	Equal(t, wire.Obj(applied["failed"].([]any)[0])["slot"], "acc1")
+	Equal(t, Text(t, filepath.Join(c.p.Slot("acc3"), "config.toml")), "model = \"new\"\n")
+	for _, invalid := range []any{nil, []any{}, "bad"} {
+		body["revisions"] = invalid
+		c.call("POST", path, body, 400)
+	}
+	body["revisions"] = M{"acc1": nil}
+	failed := c.call("POST", path, body, 400)
+	Equal(t, len(failed["failed"].([]any)), 3)
+}
+
+func TestBatchInvalidAndLinks(t *testing.T) {
+	c := setup(t)
+	path := "config/batch-quick"
+	for _, slots := range []any{nil, []string{}, "acc1", []bool{true}, []string{"acc1", "../bad"}, []string{"default"}} {
+		c.call("POST", path, M{"slots": slots, "changes": M{"model": "new"}}, 400)
+	}
+	for _, invalid := range []any{M{}, nil, []any{}, M{"other": "x"}, M{"model": false}, M{"model": "a\nb"}} {
+		c.call("POST", path, M{"slots": []string{"acc1"}, "changes": invalid}, 400)
+	}
+	a := filepath.Join(c.p.Slot("acc1"), "config.toml")
+	Write(t, a, "[invalid")
+	Link(t, a, filepath.Join(c.p.Slot("acc2"), "config.toml"))
+	Link(t, c.p.Slot("acc1"), c.p.Slot("alias"))
+	body := M{"slots": strings.Fields("acc1 acc2 alias missing acc3"), "changes": M{"model": nil}}
+	items := c.post(path+"/preview", body)["items"].([]any)
+	for i, v := range items {
+		Equal(t, wire.Obj(v)["ok"], i == 4)
+		Equal(t, wire.Obj(v)["diffs"], []any{})
+	}
+	Equal(t, paths.Exists(c.p.Manager), false)
+	body["changes"] = M{"model": "x"}
+	data := c.post(path, body)
+	Equal(t, data["ok"], false)
+	Equal(t, len(data["failed"].([]any)), 4)
+	Equal(t, Text(t, a), "[invalid")
+}
+
+func TestAutoBalanceAPI(t *testing.T) {
+	c := setup(t)
+	path := "auto-balance"
+	defaults := c.get(path)
+	Equal(t, defaults["enabled"], false)
+	Equal(t, defaults["intervalSec"], 300.0)
+	Equal(t, c.get("overview")["autoBalance"], defaults)
+	for _, bad := range []M{{"runNow": 1}, {"enabled": "false"}, {"intervalSec": 3601}, {"mode": "bad"}} {
+		c.call("PUT", path, bad, 400)
+	}
+	c.send(request("PUT", "/api/auto-balance", `{"intervalSec":60.0}`), 400)
+	status := c.call("PUT", path, M{"enabled": true, "mode": "weeklyReset", "runNow": true}, 200)
+	Equal(t, status["lastChanged"], true)
+	Equal(t, status["lastOrder"], []any{"acc3", "acc1", "acc2"})
+	Equal(t, c.get(path), status)
+	Equal(t, c.get("overview")["autoBalance"], status)
+	c.call("PUT", path, M{"enabled": false}, 200)
+	result := c.post(path+"/run", nil)
+	Equal(t, result["enabled"], false)
+	Equal(t, result["lastChanged"], false)
+	Equal(t, strings.Count(Text(t, filepath.Join(c.p.Slot("acc2"), "calls")), "account/read"), 3)
+}
+
+func TestCacheAndAutomaticRefresh(t *testing.T) {
+	c := setup(t)
+	d := c.get("overview")
+	Equal(t, d["version"], "codex-cli 0.177.3")
+	Equal(t, wire.Obj(wire.Obj(d["slots"].([]any)[0])["config"])["raw"], nil)
+	c.get("overview?refresh=0")
+	b := c.p.Slot("acc2")
+	calls := func() int { return strings.Count(Text(t, filepath.Join(b, "calls")), "account/read") }
+	Equal(t, calls(), 1)
+	path := "slots/acc2/refresh"
+	c.call("POST", path, M{"automatic": 1}, 400)
+	Write(t, filepath.Join(b, "no-limits"), "")
+	stale := c.post(path, nil)
+	Equal(t, stale["stale"], true)
+	Equal(t, c.post(path, M{"automatic": true}), stale)
+	Equal(t, calls(), 2)
+	c.post(path, nil)
+	Equal(t, calls(), 3)
+}
+
+func TestLoginSessionAndLogout(t *testing.T) {
+	c := setup(t)
+	b := c.p.Slot("acc2")
+	pending := filepath.Join(b, "pending")
+	Write(t, pending, "")
+	path := "slots/acc2/"
+	start := c.post(path+"login/start", M{"mode": "chatgptDeviceCode"})
+	sid := "login-sessions/" + wire.Str(start["sessionId"])
+	Equal(t, c.get(sid)["status"], "pending")
+	c.call("POST", path+"logout", nil, 409)
+	c.call("POST", path+"rename", M{"newSlot": "new"}, 409)
+	c.call("DELETE", "slots/acc2", M{"confirmSlot": "acc2"}, 409)
+	Equal(t, c.post(sid+"/cancel", nil)["status"], "canceled")
+	Must(t, os.Remove(pending))
+	start = c.post(path+"login/start", nil)
+	sid = "login-sessions/" + wire.Str(start["sessionId"])
+	for range 150 {
+		if c.get(sid)["status"] != "pending" {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	Equal(t, c.get(sid)["status"], "completed")
+	c.post(path+"logout", nil)
+	Equal(t, c.post(path+"refresh", nil)["loggedIn"], false)
+	c.call("GET", "login-sessions/missing", nil, 404)
+}
+
+func TestPrimaryAndAliasGuards(t *testing.T) {
+	c := setup(t)
+	Link(t, c.p.Slot("acc1"), c.p.Slot("alias"))
+	Link(t, c.p.Slot("acc2"), c.p.Slot("link"))
+	c.call("PUT", "priority", M{"slots": []string{"alias", "acc2"}}, 200)
+	item := wire.Obj(c.get("overview?refresh=1")["slots"].([]any)[0])
+	Equal(t, item["protected"], true)
+	Equal(t, item["canonical"], "acc1")
+	Equal(t, item["loggedIn"], true)
+	for _, name := range []string{"acc1", "alias", "link"} {
+		base := "slots/" + name
+		c.call("POST", "slots", M{"slot": name}, 403)
+		c.call("DELETE", base, M{"confirmSlot": name, "autoLogout": true}, 403)
+		c.call("POST", base+"/rename", M{"newSlot": "next"}, 403)
+		c.call("POST", base+"/activate-default", nil, 403)
+		if name != "acc1" {
+			for _, action := range []string{"login/start", "logout"} {
+				msg := c.call("POST", base+"/"+action, nil, 403)
+				Equal(t, strings.Contains(wire.Str(msg["error"]), "acc1"), true)
+			}
+		}
+	}
+	c.post("slots/acc1/logout", nil)
+	Equal(t, c.post("slots/acc1/refresh", nil)["loggedIn"], false)
+}
+
+func TestRenameDeleteValidation(t *testing.T) {
+	c := setup(t)
+	path := "slots/acc2"
+	for _, v := range []any{nil, "", "acc1", "auto", "default", "acc2", "acc3", ".x", "../x", "a b", "a\n", strings.Repeat("x", 249), false, []any{}} {
+		c.call("POST", path+"/rename", M{"newSlot": v}, 400)
+	}
+	for _, b := range []M{
+		{},
+		{"confirmSlot": "acc3"},
+		{"confirmSlot": "acc2 "},
+		{"confirmSlot": "acc2", "deleteBackups": "true"},
+		{"confirmSlot": "acc2", "autoLogout": 1},
+	} {
+		c.call("DELETE", path, b, 400)
+	}
+	c.call("DELETE", path+"/config", M{"confirmSlot": "acc2"}, 404)
+	c.call("POST", "slots/missing/rename", M{"newSlot": "test"}, 404)
+	result := c.post(path+"/rename", M{"newSlot": "demo"})
+	Equal(t, result["oldSlot"], "acc2")
+	Equal(t, result["warnings"], []any{})
+	deleted := c.call("DELETE", "slots/demo", M{"confirmSlot": "demo", "deleteBackups": true}, 200)
+	Equal(t, deleted["deleted"], true)
+}
+
+func TestActivateValidation(t *testing.T) {
+	c := setup(t)
+	path := "slots/acc2/activate-default"
+	c.call("POST", "slots/missing/activate-default", nil, 404)
+	msg := c.call("POST", path, nil, 400)
+	Equal(t, strings.Contains(wire.Str(msg["error"]), "请先登录"), true)
+	for _, bad := range []M{
+		{"mode": nil},
+		{"mode": []string{}},
+		{"mode": "move"},
+		{"restartDaemon": 0},
+		{"restartDaemon": "true"},
+		{"restartDaemon": nil},
+	} {
+		c.call("POST", path, bad, 400)
+	}
+	a, b := c.p.Slot("acc1"), c.p.Slot("acc2")
+	tk := filepath.Join(b, "auth.json")
+	Empty(t, tk, 0)
+	Must(t, os.Remove(a))
+	c.call("POST", path, nil, 404)
+	Link(t, b, a)
+	c.call("POST", path, nil, 403)
+	for _, name := range []string{"acc1", "acc2"} {
+		for _, action := range []string{"login/start", "logout"} {
+			c.call("POST", "slots/"+name+"/"+action, nil, 403)
+		}
+	}
+}
+
+func TestActivateBackupPrivacyAndRestart(t *testing.T) {
+	c := setup(t)
+	a, b := c.p.Slot("acc1"), c.p.Slot("acc2")
+	path := "slots/acc2/activate-default"
+	Empty(t, filepath.Join(a, "auth.json"), 5)
+	Empty(t, filepath.Join(b, "auth.json"), 9)
+	result := c.post(path, nil)
+	Equal(t, result, M{"ok": true, "slot": "acc2", "primary": "acc1", "mode": "swap", "daemonNote": nil, "daemonRestarted": false})
+	backups, e := os.ReadDir(filepath.Join(c.p.Manager, "auth-backups"))
+	Must(t, e)
+	Equal(t, len(backups), 1)
+	name := backups[0].Name()
+	Equal(t, strings.HasSuffix(name, "_acc1.auth.bak"), true)
+	for _, url := range []string{"/auth-backups/", "/api/auth-backups/", "/api/slots/acc1/config/", "/js/../../auth-backups/"} {
+		c.send(request("GET", url+name, ""), 404)
+	}
+	c.call("POST", "slots/acc1/config/restore", M{"filename": name}, 400)
+	for _, url := range []string{"overview", "slots/acc1/config", "slots/acc2/config"} {
+		d, _ := json.Marshal(c.get(url))
+		Equal(t, strings.Contains(string(d), name), false)
+	}
+	Write(t, filepath.Join(a, "test-daemon"), "")
+	body := M{"mode": "copy", "restartDaemon": true}
+	Equal(t, c.post(path, body)["daemonRestarted"], true)
+	Write(t, filepath.Join(a, "daemon-error"), "")
+	result = c.post(path, body)
+	Equal(t, result["daemonRestarted"], false)
+	Equal(t, result["daemonNote"] != nil, true)
+}
+
+func TestQuickEditsFollowRequestOrder(t *testing.T) {
+	c := setup(t)
+	body := `{"slots":["acc1"],"changes":{"service_tier":"priority","model":"demo","cli_auth_credentials_store":"file"}}`
+	w := c.send(request("POST", "/api/config/batch-quick/preview", body), 200)
+	var response struct {
+		Items []struct{ Diffs []struct{ Key string } }
+	}
+	Must(t, json.Unmarshal(w.Body.Bytes(), &response))
+	var keys []string
+	for _, diff := range response.Items[0].Diffs {
+		keys = append(keys, diff.Key)
+	}
+	Equal(t, keys, []string{"service_tier", "model", "cli_auth_credentials_store"})
+	c.send(request("POST", "/api/config/batch-quick", body), 200)
+	Equal(t, Text(t, filepath.Join(c.p.Slot("acc1"), "config.toml")), `service_tier = "priority"
+model = "demo"
+cli_auth_credentials_store = "file"
+`)
+}

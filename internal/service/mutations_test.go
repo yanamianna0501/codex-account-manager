@@ -1,0 +1,374 @@
+package service
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/yanamianna0501/codex-account-manager/internal/paths"
+	tk "github.com/yanamianna0501/codex-account-manager/internal/testkit"
+	"github.com/yanamianna0501/codex-account-manager/internal/wire"
+)
+
+func migration(t *testing.T) (*Service, string) {
+	t.Helper()
+	p := tk.Home(t)
+	p.Priority = "acc20, acc2"
+	p.Disabled = "acc2\tacc3"
+	s := New(p)
+	t.Cleanup(s.Close)
+	st := s.State
+	_, e := st.Inventory()
+	tk.Must(t, e)
+	tk.Write(t, st.Priority, "# order\nacc3\n acc2  # first\nacc2 # duplicate\nacc20\nacc1\n")
+	tk.Write(t, st.Disabled, "# disabled\nacc2 # manual\n\nacc3 # untouched\nacc2\n")
+	tk.Write(t, st.Pref, "acc2\n")
+	tk.Write(t, filepath.Join(st.Cooldowns, "acc2"), "9999999999\n100\n")
+	for _, n := range []string{"acc2", "acc20"} {
+		tk.Write(t, filepath.Join(st.Leases, n+"@99999999.old.lease"), "")
+	}
+	tk.Write(t, filepath.Join(p.Slot("acc2"), "config.toml"), `model="old"`)
+	d, e := s.ConfigOp("acc2", "quick", M{"changes": M{"model": "new"}})
+	tk.Must(t, e)
+	_, e = s.Overview(false, "", false)
+	tk.Must(t, e)
+	return s, filepath.Join(p.Manager, "config-backups", "acc2", wire.Str(d["backup"]))
+}
+
+func assertChanged(t *testing.T, s *Service, result M) {
+	t.Helper()
+	tk.Equal(t, result["ok"], true)
+	tk.Equal(t, len(result["warnings"].([]string)), 2)
+	tk.Equal(t, paths.Exists(s.P.Slot("acc2")), false)
+	tk.Equal(t, s.cache["acc2"] == nil, true)
+	tk.Equal(t, paths.Exists(filepath.Join(s.State.Cooldowns, "acc2")), false)
+	files, e := os.ReadDir(s.State.Leases)
+	tk.Must(t, e)
+	tk.Equal(t, len(files), 1)
+	tk.Equal(t, files[0].Name(), "acc20@99999999.old.lease")
+	tk.Mode(t, s.State.Priority, 0600)
+	tk.Mode(t, s.State.Disabled, 0600)
+}
+
+func TestRenameStateAndCache(t *testing.T) {
+	s, backup := migration(t)
+	st := s.State
+	tk.Link(t, s.P.Slot("acc2"), s.P.Slot("work"))
+	name := "team.A_2-x"
+	tk.Write(t, st.Priority, tk.Text(t, st.Priority)+"work # alias\n"+name+"\n")
+	id := paths.Key(s.P.Slot("acc2"))
+	result, e := s.Rename("acc2", name)
+	tk.Must(t, e)
+	assertChanged(t, s, result)
+	dest := s.P.Slot(name)
+	tk.Equal(t, paths.Key(dest), id)
+	tk.Equal(t, tk.Text(t, st.Priority), "# order\nacc3\n team.A_2-x  # first\n# duplicate\nacc20\nacc1\n# alias\n")
+	tk.Equal(t, tk.Text(t, st.Disabled), "# disabled\nteam.A_2-x # manual\n\nacc3 # untouched\n")
+	tk.Equal(t, tk.Text(t, st.Pref), name+"\n")
+	tk.Equal(t, tk.Text(t, filepath.Join(st.Cooldowns, name)), "9999999999\n100\n")
+	tk.Equal(t, tk.Text(t, filepath.Join(s.P.Manager, "config-backups", name, filepath.Base(backup))), `model="old"`)
+	item, e := s.Overview(false, name, false)
+	tk.Must(t, e)
+	tk.Equal(t, item["canonical"], name)
+	tk.Equal(t, item["home"], dest)
+	tk.Equal(t, strings.Contains(wire.Str(item["command"]), dest), true)
+	tk.Equal(t, strings.Count(tk.Text(t, filepath.Join(dest, "calls")), "account/read"), 1)
+	s.probe = func(string, float64) M { return M{"warning": "no quota"} }
+	item, e = s.Overview(true, name, false)
+	tk.Must(t, e)
+	tk.Equal(t, item["lastGoodAt"], nil)
+}
+
+func TestRenameBackupMergeAndLongestCooldown(t *testing.T) {
+	s, backup := migration(t)
+	folder := filepath.Join(s.P.Manager, "config-backups", "next")
+	tk.Must(t, paths.Private(folder))
+	collision := filepath.Join(folder, filepath.Base(backup))
+	tk.Write(t, collision, "existing")
+	tk.Write(t, filepath.Join(folder, ".lock"), "")
+	later := filepath.Join(s.State.Cooldowns, "next")
+	tk.Write(t, later, "10000000000\n200\n")
+	_, e := s.Rename("acc2", "next")
+	tk.Must(t, e)
+	tk.Equal(t, tk.Text(t, later), "10000000000\n200\n")
+	tk.Equal(t, paths.Exists(filepath.Dir(backup)), false)
+	tk.Equal(t, tk.Text(t, collision), "existing")
+	files, e := os.ReadDir(folder)
+	tk.Must(t, e)
+	tk.Equal(t, len(files), 3)
+	earlier := filepath.Join(s.State.Cooldowns, "last")
+	tk.Write(t, earlier, "9999999999\n")
+	result, e := s.Rename("next", "last")
+	tk.Must(t, e)
+	tk.Equal(t, tk.Text(t, earlier), "10000000000\n200\n")
+	tk.Equal(t, result["warnings"], []string{})
+}
+
+func TestDeletePreservesHistoryAndLinkTargets(t *testing.T) {
+	s, backup := migration(t)
+	a, b := s.P.Slot("acc1"), s.P.Slot("acc2")
+	tk.Link(t, a, filepath.Join(b, "rules"))
+	outside := filepath.Join(a, "keep")
+	tk.Write(t, outside, "safe")
+	tk.Link(t, outside, filepath.Join(b, "link"))
+	result, e := s.Delete("acc2", "acc2", false, false)
+	tk.Must(t, e)
+	assertChanged(t, s, result)
+	tk.Equal(t, tk.Text(t, outside), "safe")
+	tk.Equal(t, tk.Text(t, backup), `model="old"`)
+	tk.Equal(t, paths.Exists(s.State.Pref), false)
+	tk.Equal(t, tk.Text(t, s.State.Priority), "# order\nacc3\n # first\n# duplicate\nacc20\nacc1\n")
+	tk.Equal(t, tk.Text(t, s.State.Disabled), "# disabled\n# manual\n\nacc3 # untouched\n")
+}
+
+func TestDeleteBackupsOptIn(t *testing.T) {
+	s, backup := migration(t)
+	tk.Link(t, s.P.Slot("acc3"), filepath.Join(filepath.Dir(backup), "link"))
+	_, e := s.Delete("acc2", "acc2", true, false)
+	tk.Must(t, e)
+	tk.Equal(t, paths.Exists(filepath.Dir(backup)), false)
+	tk.Equal(t, paths.Exists(s.P.Slot("acc3")), true)
+}
+
+func TestUnsafeStateAbortsMutation(t *testing.T) {
+	s := fixture(t)
+	b := s.P.Slot("acc2")
+	folder := filepath.Join(s.P.Manager, "config-backups")
+	tk.Must(t, paths.Private(folder))
+	bad := filepath.Join(folder, "acc2")
+	tk.Link(t, s.P.Slot("acc3"), bad)
+	check := func() {
+		_, e := s.Delete("acc2", "acc2", true, false)
+		tk.Code(t, e, 403)
+		_, e = s.Rename("acc2", "test")
+		tk.Code(t, e, 403)
+		tk.Equal(t, paths.Exists(b), true)
+	}
+	check()
+	tk.Must(t, os.Remove(bad))
+	tk.Link(t, s.State.Pref, s.State.Priority)
+	check()
+}
+
+func TestDeleteCredentialsAndAutoLogout(t *testing.T) {
+	s := fixture(t)
+	b := s.P.Slot("acc2")
+	auth := filepath.Join(b, "auth.json")
+	tk.Empty(t, auth, 0)
+	_, e := s.Delete("acc2", "acc2", false, false)
+	tk.Code(t, e, 403)
+	fail := filepath.Join(b, "logout-error")
+	tk.Write(t, fail, "")
+	_, e = s.Delete("acc2", "acc2", false, true)
+	tk.Code(t, e, 502)
+	tk.Must(t, os.Remove(fail))
+	_, e = s.Delete("acc2", "acc2", false, true)
+	tk.Code(t, e, 403)
+	tk.Write(t, filepath.Join(b, "remove-placeholder"), "")
+	_, e = s.Delete("acc2", "acc2", false, true)
+	tk.Must(t, e)
+	tk.Equal(t, paths.Exists(b), false)
+}
+
+func TestSwitchOpaqueCopySwapRetention(t *testing.T) {
+	s := fixture(t)
+	a, b := s.P.Slot("acc1"), s.P.Slot("acc2")
+	dst, src := filepath.Join(a, "auth.json"), filepath.Join(b, "auth.json")
+	tk.Empty(t, dst, 256)
+	tk.Empty(t, src, 3)
+	other := map[string]os.FileInfo{}
+	for _, home := range []string{a, b} {
+		for _, name := range []string{"config.toml", "plugins", "mcp_servers", "projects", "sessions", ".codex-global-state.json"} {
+			path := filepath.Join(home, name)
+			tk.Write(t, path, "# keep")
+			info, e := os.Stat(path)
+			tk.Must(t, e)
+			other[path] = info
+		}
+	}
+	_, e := s.Activate("acc2", "swap", false)
+	tk.Must(t, e)
+	size := func(path string) int64 { f, e := os.Stat(path); tk.Must(t, e); tk.Mode(t, path, 0600); return f.Size() }
+	tk.Equal(t, size(dst), int64(3))
+	tk.Equal(t, size(src), int64(256))
+	folder := filepath.Join(s.P.Manager, "auth-backups")
+	entries, e := os.ReadDir(folder)
+	tk.Must(t, e)
+	tk.Equal(t, len(entries), 1)
+	backup := filepath.Join(folder, entries[0].Name())
+	tk.Equal(t, size(backup), int64(256))
+	before, e := os.Stat(src)
+	tk.Must(t, e)
+	for range 11 {
+		_, e = s.Activate("acc2", "copy", false)
+		tk.Must(t, e)
+	}
+	after, e := os.Stat(src)
+	tk.Must(t, e)
+	tk.Equal(t, os.SameFile(before, after), true)
+	tk.Equal(t, after.ModTime(), before.ModTime())
+	tk.Equal(t, size(dst), int64(256))
+	entries, e = os.ReadDir(folder)
+	tk.Must(t, e)
+	tk.Equal(t, len(entries), 10)
+	tk.Equal(t, paths.Exists(backup), false)
+	for path, info := range other {
+		current, e := os.Stat(path)
+		tk.Must(t, e)
+		tk.Equal(t, os.SameFile(info, current), true)
+	}
+}
+
+func TestSwitchFirstLoginAndKeyring(t *testing.T) {
+	s := fixture(t)
+	a, b := s.P.Slot("acc1"), s.P.Slot("acc2")
+	config := func(home string, raw string) { tk.Write(t, filepath.Join(home, "config.toml"), raw) }
+	const keyring = `cli_auth_credentials_store="keyring"`
+	config(b, keyring)
+	check := func(mode, want string) {
+		_, e := s.Activate("acc2", mode, false)
+		tk.Code(t, e, 400)
+		tk.Equal(t, strings.Contains(e.Error(), want), true)
+	}
+	check("swap", "来源")
+	check("copy", "来源")
+	config(b, "[profile]\n"+keyring)
+	config(a, keyring)
+	check("swap", "acc1")
+	check("copy", "acc1")
+	dst, src := filepath.Join(a, "auth.json"), filepath.Join(b, "auth.json")
+	tk.Empty(t, src, 0)
+	config(a, "")
+	_, e := s.Activate("acc2", "swap", false)
+	tk.Must(t, e)
+	tk.Equal(t, paths.Exists(dst), true)
+	tk.Equal(t, paths.Exists(src), false)
+	tk.Equal(t, paths.Exists(filepath.Join(s.P.Manager, "auth-backups")), false)
+	tk.Empty(t, src, 0)
+	config(a, keyring)
+	check("swap", "keyring")
+	_, e = s.Activate("acc2", "copy", false)
+	tk.Must(t, e)
+}
+
+func TestSwitchCutoffSurvivesRestartRenameDelete(t *testing.T) {
+	s := fixture(t)
+	rollout := func(home string, stamp float64) {
+		dir := filepath.Join(home, "sessions", "2026", "12", "01")
+		tk.Must(t, os.MkdirAll(dir, 0700))
+		tk.Write(t, filepath.Join(dir, "rollout-demo.jsonl"), fmt.Sprintf(`{"type":"event_msg","timestamp":%f,"payload":{"type":"token_count","rate_limits":{"primary":{"window_minutes":300,"used_percent":20}}}}`, stamp))
+	}
+	for _, name := range []string{"acc1", "acc2", "acc3"} {
+		home := s.P.Slot(name)
+		tk.Empty(t, filepath.Join(home, "auth.json"), 0)
+		rollout(home, wire.Now()-10)
+		tk.Write(t, filepath.Join(home, "no-limits"), "")
+	}
+	tk.Must(t, paths.Private(s.P.Manager))
+	journal := filepath.Join(s.P.Manager, "switch_journal.json")
+	tk.Write(t, journal, `[{"stage":"started","mode":"swap","slot":"acc2"}]`)
+	check := func(svc *Service) {
+		d, e := svc.Overview(true, "", false)
+		tk.Must(t, e)
+		for _, item := range d["slots"].([]M) {
+			if item["slot"] == "acc3" {
+				tk.Equal(t, item["quotaSource"], "rollout_cache")
+			} else {
+				tk.Equal(t, strings.Contains(wire.Str(item["probeError"]), "切换前"), true)
+				tk.Equal(t, item["rateLimits"], nil)
+			}
+		}
+	}
+	check(s)
+	_, e := s.Activate("acc2", "swap", false)
+	tk.Must(t, e)
+	tk.Equal(t, len(s.cache), 1)
+	tk.Mode(t, filepath.Join(s.P.Manager, "slot_meta.json"), 0600)
+	again := New(s.P)
+	defer again.Close()
+	check(again)
+	rollout(s.P.Slot("acc2"), wire.Now())
+	item, e := again.Overview(true, "acc2", false)
+	tk.Must(t, e)
+	tk.Equal(t, item["source"], "rollout_cache")
+	m, e := s.records.Metadata()
+	tk.Must(t, e)
+	_, e = again.Rename("acc2", "work")
+	tk.Must(t, e)
+	moved, e := s.records.Metadata()
+	tk.Must(t, e)
+	tk.Equal(t, moved, M{"work": m["acc2"], "acc1": m["acc1"]})
+	tk.Must(t, os.Remove(filepath.Join(s.P.Slot("work"), "auth.json")))
+	_, e = again.Delete("work", "work", false, false)
+	tk.Must(t, e)
+	moved, e = s.records.Metadata()
+	tk.Must(t, e)
+	tk.Equal(t, moved, M{"acc1": m["acc1"]})
+}
+
+func TestUnsafeBackupAndFailedJournal(t *testing.T) {
+	s := fixture(t)
+	for _, slot := range []string{"acc1", "acc2"} {
+		tk.Empty(t, filepath.Join(s.P.Slot(slot), "auth.json"), 0)
+	}
+	folder := filepath.Join(s.P.Manager, "auth-backups")
+	tk.Must(t, paths.Private(folder))
+	tk.Link(t, s.P.Slot("acc3"), filepath.Join(folder, "20261201T030000.000000Z_acc1.auth.bak"))
+	_, e := s.Activate("acc2", "swap", false)
+	tk.Code(t, e, 403)
+	var entries []M
+	tk.Must(t, json.Unmarshal([]byte(tk.Text(t, filepath.Join(s.P.Manager, "switch_journal.json"))), &entries))
+	tk.Equal(t, entries[0]["stage"], "failed")
+	tk.Equal(t, entries[0]["error"], "账号切换未完成")
+}
+
+func TestLoginAndLeaseConflicts(t *testing.T) {
+	s := fixture(t)
+	_, e := s.State.Inventory()
+	tk.Must(t, e)
+	tk.Link(t, s.P.Slot("acc2"), s.P.Slot("work"))
+	for _, slot := range []string{"acc1", "acc2", "work"} {
+		file := filepath.Join(s.State.Leases, fmt.Sprintf("%s@%d.live.lease", slot, os.Getpid()))
+		tk.Write(t, file, "")
+		_, e = s.Activate("acc2", "copy", false)
+		tk.Code(t, e, 409)
+		if slot != "acc1" {
+			_, e = s.Rename("acc2", "new")
+			tk.Code(t, e, 409)
+			_, e = s.Delete("acc2", "acc2", false, false)
+			tk.Code(t, e, 409)
+		}
+		tk.Must(t, os.Remove(file))
+	}
+	for _, slot := range []string{"acc1", "acc2"} {
+		tk.Write(t, filepath.Join(s.P.Slot(slot), "pending"), "")
+		session, e := s.Login(slot, "chatgpt")
+		tk.Must(t, e)
+		_, e = s.Activate("acc2", "swap", false)
+		tk.Code(t, e, 409)
+		tk.Code(t, s.Logout(slot), 409)
+		_, e = s.Logins.Cancel(wire.Str(session["sessionId"]))
+		tk.Must(t, e)
+	}
+	tk.Must(t, s.Logout("acc2"))
+	tk.Equal(t, s.cache["acc2"] == nil, true)
+}
+
+func TestBrokenJournalFailsClosed(t *testing.T) {
+	s := fixture(t)
+	tk.Must(t, paths.Private(s.P.Manager))
+	tk.Write(t, filepath.Join(s.P.Manager, "switch_journal.json"), "{")
+	s.probe = func(string, float64) M {
+		return M{"source": "rollout_cache", "snapshotTimestamp": time.Now().Unix(), "rateLimits": M{"fiveHour": M{"usedPercent": 1}}}
+	}
+	d, e := s.Overview(false, "", false)
+	tk.Must(t, e)
+	tk.Equal(t, d["switchWarning"] != nil, true)
+	for _, slot := range d["slots"].([]M) {
+		tk.Equal(t, slot["rateLimits"], nil)
+	}
+}
