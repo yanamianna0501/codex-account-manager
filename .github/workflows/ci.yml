@@ -1,0 +1,38 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Syntax & bytecode checks
+        run: |
+          python3 -m py_compile app.py codex_manager/*.py
+          for f in static/js/*.js; do node --check "$f"; done
+          sh -n start.sh
+
+      - name: Python unit tests
+        run: python3 -W error -m unittest discover -s tests -v
+
+      - name: Frontend unit tests
+        run: node tests/frontend.mjs
