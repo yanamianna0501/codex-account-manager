@@ -1,113 +1,187 @@
+<img align="right" src="./static/mark.svg" alt="" width="72" height="72">
+
 # Codex Account Manager
 
-轻量、单文件、跨平台的本地 **Codex CLI** 多槽位（`CODEX_HOME`）账号、配额与配置管理控制台，原生支持 **macOS / Linux / Windows**。
+[English](./README.md) | [简体中文](./README.zh-CN.md)
 
-- **单二进制开箱即用**：基于 Go 编译，使用 `go:embed` 内嵌零构建原生前端，无需安装 Python 或 Node.js 运行时，内置前后台服务管理与 CLI 诊断命令。
-- **官方协议探测**：通过 `codex app-server --listen stdio://` JSON-RPC 查询账号、5 小时/周配额与 14 天用量统计，不调用私有网页接口。
-- **零用户态凭据解析**：从不读取、解析或输出 `auth.json` 内容；切换主账号登录态仅使用原生安全文件传输与原子替换，保留最近 10 份本地备份并带事务日志。
-- **多槽位调度与均衡**：支持 `5h 剩余`、`周剩余`、`综合剩余`、`周重置优先` 四种排序与后台自动均衡、同账号冗余检测、上次有效配额保留、批量快捷配置 Diff 预览与隐私打码模式。
+[![Release](https://img.shields.io/github/v/release/yanamianna0501/codex-account-manager?label=Release)](https://github.com/yanamianna0501/codex-account-manager/releases/latest)
+[![Go 1.24+](https://img.shields.io/badge/Go-1.24%2B-00ADD8?logo=go&logoColor=white)](./go.mod)
+[![CI](https://img.shields.io/github/actions/workflow/status/yanamianna0501/codex-account-manager/ci.yml?branch=main&label=CI)](https://github.com/yanamianna0501/codex-account-manager/actions/workflows/ci.yml)
+[![MIT License](https://img.shields.io/badge/license-MIT-22a06b)](./LICENSE)
 
-## 快速开始
+**See which Codex account has quota left, choose the next CLI slot, and switch the desktop app’s sign-in.** One local dashboard for macOS, Linux and Windows.
 
-### 方式一：下载预编译单文件
+[Quick start](#quick-start) · [CLI routing](#choose-the-next-cli-slot) · [App switching](#switch-the-desktop-app) · [Batch edits](#preview-configuration-changes)
 
-从 [GitHub Releases](https://github.com/yanamianna0501/codex-account-manager/releases) 下载对应系统的可执行文件（支持 `darwin`/`linux`/`windows` 的 `amd64`/`arm64`），放到 `PATH` 目录即可运行。
+[![Three Codex slots, a 14-day usage chart, privacy mode, batch preview and the switch dialog](./docs/screenshots/demo.gif)](./docs/screenshots/hero-dashboard.png)
 
-### 方式二：从源码编译（Go 1.24+）
+[Dashboard](./docs/screenshots/hero-dashboard.png) · [Privacy mode](./docs/screenshots/privacy-mode.png) · [Swap or copy](./docs/screenshots/switch-modal.png) · Synthetic demo data
+
+- **One static Go binary.** Release builds use Go with `CGO_ENABLED=0` and bundle the UI with `go:embed`. No Node.js or Python runtime required.
+- **Official CLI data.** The manager queries `codex app-server --listen stdio://` over JSON-RPC for account, quota and usage data. It never parses `auth.json`.
+- **Two separate controls.** Four auto-balance modes update `cli-worker-dispatch` priorities. Switching the app is an explicit swap or copy with atomic file replacement, 10 rolling backups and a transaction journal.
+
+## Quick start
+
+Install the [official Codex CLI](https://developers.openai.com/codex/cli/) first. Check `codex --version` or set `CODEX_BIN` to the absolute path of the executable. The dashboard currently uses Chinese labels.
+
+### 1. Install the manager
+
+**macOS / Linux**
 
 ```sh
-make build
-# 或直接编译安装到 ~/.local/bin
-CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o ~/.local/bin/codex-account-manager .
+curl -fsSL https://raw.githubusercontent.com/yanamianna0501/codex-account-manager/main/scripts/install.sh | sh
 ```
 
-### 常用命令
+The default is `~/.local/bin/codex-account-manager`. If the directory is missing from `PATH`, run `export PATH="$HOME/.local/bin:$PATH"` and add it to your shell profile. To change the destination, replace `| sh` with `| INSTALL_DIR=/your/bin sh`. Use `| sh -s -- --dry-run` to preview.
+
+**Windows PowerShell**
+
+```powershell
+irm https://raw.githubusercontent.com/yanamianna0501/codex-account-manager/main/scripts/install.ps1 | iex
+```
+
+Installs to `%LOCALAPPDATA%\Programs\codex-account-manager\codex-account-manager.exe` and updates the current session’s `PATH`. To persist it for your user, set `$env:CAM_ADD_TO_PATH = '1'` before installation or run the downloaded script with `-AddToPath`.
+
+Both installers verify the exact release asset against `SHA256SUMS.txt` before replacing the executable. Rerun to upgrade.
+
+<details>
+<summary>Download a release or build from source</summary>
+
+From [Releases](https://github.com/yanamianna0501/codex-account-manager/releases/latest), choose `amd64` for Intel/AMD x64 or `arm64` for Apple silicon and other 64-bit ARM systems.
+
+| Platform | Asset |
+| --- | --- |
+| macOS | `codex-account-manager-darwin-<arch>` |
+| Linux | `codex-account-manager-linux-<arch>` |
+| Windows | `codex-account-manager-windows-<arch>.exe` |
+
+Compare the SHA-256 hash with `SHA256SUMS.txt`. Rename the binary to `codex-account-manager` (keep `.exe` on Windows), move it to a directory on `PATH` and run `chmod +x codex-account-manager` on macOS/Linux.
+
+With Git, Go 1.24+ and Make installed, build and run from the repository root.
 
 ```sh
-# 前台运行（默认绑定 127.0.0.1:4319）
-codex-account-manager --open
-codex-account-manager serve --host 127.0.0.1 --port 4319 --open
+git clone https://github.com/yanamianna0501/codex-account-manager.git
+cd codex-account-manager
+make build
+./codex-account-manager --open
+```
 
-# 后台守护模式
+</details>
+
+### 2. Open the dashboard
+
+```sh
+codex-account-manager --open
+```
+
+Open [127.0.0.1:4319](http://127.0.0.1:4319/) if the browser doesn’t start. Keep the terminal open and press **Ctrl+C** to stop. The server only listens on loopback and has no separate password. Use it on a trusted machine.
+
+### 3. Add a slot and check quota
+
+A **slot** is a named `CODEX_HOME` directory. The manager discovers `acc1` in `~/.codex` and additional slots in `~/.codex-<slot>`.
+
+1. Press **N** (新建槽位), name the slot `work`, and choose a model and reasoning effort. You can enable Priority and share the default `AGENTS.md` and `rules`.
+2. Choose **立即登录** and sign in through the browser or a device code. Press **R** (刷新全部) to refresh all cards. Expand **用量统计** for the 14-day token chart, peak day and streaks when the CLI provides usage data.
+3. Click the copy icon beside the slot path and run the copied command in a terminal. On macOS/Linux the command for `work` is `CODEX_HOME=~/.codex-work codex`.
+
+**Sharing your screen?** Press **P** (隐私) to mask emails, workspaces and home paths on cards and confirmation dialogs. The browser remembers this setting. Copied commands and the raw TOML editor still show full values.
+
+## Choose the next CLI slot
+
+Drag cards to change priority, pin a preferred slot, or use **按额度排序** for a one-time sort. **自动均衡** is off by default. Enable it to refresh and reorder every 60–3600 seconds while the service runs.
+
+| Mode | Ranking rule |
+| --- | --- |
+| `fiveHour` | Most remaining quota in the five-hour window |
+| `weekly` | Most weekly quota remaining |
+| `combined` | 65% five-hour + 35% weekly remaining, or the available window |
+| `weeklyReset` | Earliest upcoming weekly reset with weekly quota left and at least 20% five-hour quota if reported |
+
+Exhaustion in either window marks a slot as limited. Duplicate detection uses account ID, falling back to lowercase email and workspace. **禁用冗余槽位** keeps the highest-priority enabled slot in each group. Shared quotas count once in the averages.
+
+## Switch the desktop app
+
+On a signed-in secondary slot, choose **切到 App** and check the source and `acc1` identities. Only the local sign-in changes. Configuration, plugins, MCP servers and sessions stay in place.
+
+| Choice | Result for the source slot |
+| --- | --- |
+| **Swap** (互换, default) | Receives the previous `acc1` sign-in. If `acc1` had no credentials, the source becomes signed out. |
+| **Copy** (复制) | Keeps its sign-in. Both slots now share the same account and quota. |
+
+The manager checks for active leases, pending logins and incompatible keyring settings. Switching requires a local `auth.json` at the source. Each replacement is atomic. If the second swap step fails, the manager attempts to roll back `acc1`. Reopen the app or select the daemon restart option to pick up the change.
+
+## Preview configuration changes
+
+Choose **批量配置**, select slots and check only the fields to change. A checked empty field removes that top-level setting. Click **预览变更** to review each diff, then confirm. The preview supplies SHA-256 revisions to detect intervening edits. Quick edits preserve comments and tables such as `mcp_servers` and `projects`. Each slot retains up to 20 configuration backups.
+
+<details>
+<summary>Refresh behavior, slot protection and troubleshooting</summary>
+
+- Normal reads reuse results for 60 seconds. Refreshes run up to four probes concurrently. The dashboard schedules a refresh 6–10 seconds after a quota reset.
+- A failed probe can show the last good quota with a stale marker and error. Offline rollout snapshots must be at most 24 hours old and cannot predate the last switch. Run `codex-account-manager doctor --refresh --json` to inspect each slot’s source and errors.
+- If switching is blocked, wait for active jobs and logins to finish. A source using `keyring` must switch to `file` storage and sign in again. A keyring-backed `acc1` can only receive a copy when local credentials already exist.
+- `acc1` and its aliases are protected from reinitialization, renaming and deletion. Use the real directory for login, logout and switching. Renaming a secondary slot migrates routing state and configuration backups. Deletion requires the exact name and stops on logout failure or remaining protected credentials.
+
+</details>
+
+<details>
+<summary>CLI, environment and local files</summary>
+
+```sh
+codex-account-manager serve --host 127.0.0.1 --port 4319 --open
+# Alternatively, manage a background service
 codex-account-manager start --port 4319 --open
 codex-account-manager status --port 4319
 codex-account-manager stop --port 4319
-
-# 命令行查看槽位、路由顺序与配额摘要（支持 JSON）
 codex-account-manager doctor
 codex-account-manager doctor --refresh --json
-
-# 查看版本
 codex-account-manager version
 ```
 
-服务只接受回环地址。后台模式的 PID 和日志按端口保存在缓存目录（Unix 为 `$XDG_CACHE_HOME/codex-account-manager/`，默认 `~/.cache/codex-account-manager/`；Windows 为 `%LOCALAPPDATA%\codex-account-manager\`）。前台运行可用 `Ctrl+C` 退出。
-
-## 核心功能
-
-- **槽位生命周期**：按 **N** 新建槽位（可选普通或 Priority 层级、模型与推理强度，并可选共享主账号的 `AGENTS.md` 和 `rules`），通过浏览器或设备码完成 ChatGPT 登录。默认主目录 `acc1`（`~/.codex`）及其别名受保护，禁止重新初始化、重命名或删除；符号链接槽位禁止登录、登出或切号。
-- **配额探测与容错**：按 **R** 刷新全部（默认并发池上限 4）。普通读取复用 60 秒内缓存；实时探测失败时保留最近一次有效配额并在卡片上展示过期标记与错误原因，直到账号登出、切换或身份变更。离线 rollout 快照仅接受 24 小时内且晚于最近一次切换账号的记录；前端在配额 `resetsAt` 到点后 6–10 秒会自动去重刷新对应槽位。
-- **隐私打码**：按 **P** 或点击顶部 **隐私**，卡片与确认弹窗遮盖邮箱、工作区名和路径用户名（保存在浏览器 `codex-privacy`）。复制命令仍使用真实路径，原始 TOML 编辑器仍展示完整内容。
-- **用量统计与同账号去重**：CLI 返回 `account/usage/read` 时可展开查看累计 Token、单日峰值、最长单轮、连续天数及最近 14 天柱状图。同账号检测优先匹配账号 ID（缺失时按小写邮箱与工作区名匹配），支持一键 **禁用冗余槽位**（每组仅保留优先级最高者）。
-- **四种额度排序与自动均衡**：支持 **5h 剩余**、**周剩余**、**综合剩余**（5h 65% + 周 35%）与 **周重置优先**（`weeklyReset`，在 5h 余量 `>= 20%` 且周余量 `> 0%` 的可用槽位中优先排周重置时间更早者）。任一窗口剩余 `<= 0%` 自动降入受限层，不再误标就绪。自动均衡默认关闭，配置与运行记录保存在 `auto_balance.json`（`0600`）。
-- **安全配置编辑与批量 Diff 预览**：快捷配置只修改指定顶层字段并保留注释与全部配置表（如 `mcp_servers`、插件与项目），保存前校验 SHA-256 版本冲突并保留最近 20 份备份；**批量配置**支持先点击 **预览变更** 查看逐槽位字段差异，再携带各槽位版本号确认应用。
-- **重命名与删除**：重命名同步迁移优先级、禁用记录、首选、冷却、切换时间与配置备份；删除需逐字确认槽位名，默认先通过 Codex CLI 自动登出，若登出失败或仍存在受保护凭据文件则中止。
-
-## 切换 Codex App 主账号（`acc1`）
-
-在已登录的普通槽位点击 **切到 App**，核对来源与当前 `acc1` 后选择切换方式：
-
-- **互换（`swap`，默认）**：将原主目录凭据换回来源槽位（若主目录原本无凭据，切换后移除来源凭据）。
-- **复制（`copy`）**：保留来源槽位凭据，覆盖主目录凭据。
-
-安全保护细节：
-- 切换前会校验双方活跃租约、登录中状态及 `config.toml` 的 `cli_auth_credentials_store`（若涉及系统钥匙串 `keyring` 会提前拦截提示）。
-- 仅处理 `auth.json`，不改动配置、插件、MCP、项目和会话历史。覆盖前备份原主目录凭据至 `auth-backups/<时间戳>_acc1.auth.bak`（保留最近 10 份），并在 `slot_meta.json` 与 `switch_journal.json` 中记录非敏感切换时间与最近 20 条事务阶段（绝不含任何凭据内容）。
-- 每步原子替换，互换第二步失败时自动回滚主目录并在概览中给出提醒；切换后可选择重启本地 `codex app-server` 守护进程。
-
-## 环境变量与目录约定
-
-| 变量 | 说明 |
+| Variable | Purpose |
 | --- | --- |
-| `HOME` / `USERPROFILE` | `acc1` 使用 `~/.codex`，其余槽位使用 `~/.codex-<slot>` |
-| `XDG_CONFIG_HOME` | Unix 默认 `~/.config`（Windows 默认 `%APPDATA%`），调度配置位于 `cli-worker-dispatch/` |
-| `XDG_CACHE_HOME` | Unix 默认 `~/.cache`（Windows 默认 `%LOCALAPPDATA%`），调度状态位于 `cli-worker-dispatch/`，管理器状态位于 `codex-account-manager/` |
-| `CODEX_BIN` | 默认从 `PATH` 查找 `codex`，自定义可执行文件请使用绝对路径 |
-| `CODEX_PRIORITY` | 非空时覆盖优先级文件，使用逗号或空白分隔 |
-| `CODEX_DISABLED` | 与禁用文件取并集 |
+| `HOME` / `USERPROFILE` | Parent of slot directories |
+| `XDG_CONFIG_HOME` | Defaults to `~/.config` or `%APPDATA%` on Windows |
+| `XDG_CACHE_HOME` | Defaults to `~/.cache` or `%LOCALAPPDATA%` on Windows |
+| `CODEX_BIN` | Defaults to `codex` on `PATH` |
+| `CODEX_PRIORITY` | Comma- or whitespace-separated override. While set, auto-balance skips priority writes. |
+| `CODEX_DISABLED` | Adds disabled slots to the file-based list |
 
-管理器使用 `cli-worker-dispatch/` 下的 `priority`、`disabled`、`preferred_codex_slot`、`cooldowns/`、`leases/` 与 `state.flock`，既可独立作为本地控制台使用，也可与外部多槽位 CLI 调度脚本共用同一套状态文件。
+Use the manager standalone or alongside `cli-worker-dispatch`. Its shared `cli-worker-dispatch/` directory holds `priority` and `disabled` under the config root, and `preferred_codex_slot`, `cooldowns/`, `leases/` and `state.flock` under the cache root.
 
-## 本地 HTTP 接口
+The cache root’s `codex-account-manager/` contains per-port daemon PID/log files, `auto_balance.json`, `config-backups/`, `slot_meta.json` and `switch_journal.json` (last 20 transactions, no credential contents). **Keep `auth-backups/` private.** It holds up to 10 previous `acc1` credential files.
 
-浏览器从同源调用 `/api/`。写请求校验匹配的 `Host` 与 `Origin`，非空请求体需为 `application/json`，单次上限 2 MiB，错误返回 `{"error":"说明"}`。
+</details>
 
-| 方法与路径 | 说明 |
+<details>
+<summary>Local HTTP API</summary>
+
+Requests use the dashboard origin. Writes require matching `Host` and `Origin`. Nonempty bodies must be JSON objects with `Content-Type: application/json` and a maximum size of 2 MiB. Errors include an `error` message.
+
+| Endpoint | Purpose |
 | --- | --- |
-| `GET /api/health`、`GET /api/overview?refresh=0` | `refresh=1` 强制探测；概览含 `autoBalance`、`duplicateGroups`、`switchWarning`，槽位含 `stale`、`probeError`、`lastGoodAt`、`lastAttemptAt`、`quotaSource`、`snapshotNote` |
-| `GET / PUT /api/auto-balance`、`POST /api/auto-balance/run` | 读写自动均衡设置（`mode`: `fiveHour` / `weekly` / `combined` / `weeklyReset`，`intervalSec`: 60–3600）或立即执行一次 |
-| `POST /api/config/batch-quick/preview` | 只读返回逐槽位字段差异与当前 `revision` |
-| `POST /api/config/batch-quick` | 批量修改快捷字段，支持可选 `revisions` 做逐槽位乐观锁冲突检测 |
-| `POST /api/slots`、`POST /api/slots/<slot>/rename`、`DELETE /api/slots/<slot>` | 新建、重命名与安全删除槽位 |
-| `POST /api/slots/<slot>/activate-default` | 切换 `acc1` 登录态（`mode`: `swap` / `copy`，`restartDaemon`: bool） |
-| `PUT /api/priority`、`POST /api/routing/auto` | 保存手动排序或重置自动路由 |
-| `POST /api/slots/<slot>/{refresh,pin,enable,disable,cooldown/clear,logout}` | 单槽位操作；`refresh` 支持 `{"automatic": true}` 遵守失败退避 |
-| `GET /api/slots/<slot>/config`、`PUT .../config/{quick,raw}`、`POST .../config/restore` | 读取、快捷/原文编辑与恢复历史备份 |
-| `POST /api/slots/<slot>/login/start`、`GET /api/login-sessions/<id>`、`POST .../cancel` | 发起、轮询与取消 ChatGPT 登录会话 |
+| `GET /api/health` · `GET /api/overview?refresh=0` | Health, routing, duplicates, switch warnings and quota sources. Use `refresh=1` to probe again. |
+| `GET /api/auto-balance` · `PUT /api/auto-balance` · `POST /api/auto-balance/run` | Read or save settings, or run once |
+| `POST /api/config/batch-quick/preview` · `POST /api/config/batch-quick` | Preview diffs and apply with optional per-slot `revisions` |
+| `POST /api/slots` · `POST /api/slots/<slot>/rename` · `DELETE /api/slots/<slot>` | Create, rename or delete |
+| `POST /api/slots/<slot>/activate-default` | Set `mode` to `swap` or `copy`, optionally set `restartDaemon` |
+| `PUT /api/priority` · `POST /api/routing/auto` | Set order or clear the preferred slot and cooldowns |
+| `POST /api/slots/<slot>/{refresh,pin,enable,disable,cooldown/clear,logout}` | Manage a slot. Refresh accepts `{"automatic":true}` to respect backoff. |
+| `GET /api/slots/<slot>/config` · `PUT …/config/{quick,raw}` · `POST …/config/restore` | Read, edit or restore TOML |
+| `POST /api/slots/<slot>/login/start` · `GET /api/login-sessions/<id>` · `POST /api/login-sessions/<id>/cancel` | Start, poll or cancel sign-in |
 
-## 开发与测试
+</details>
+
+## Development
 
 ```sh
-make test         # go vet + go test + JS 语法 + 前端单元测试
-make race         # Go 竞态检测（go test -race -count=1 ./...）
-make cross-build  # 交叉编译 6 平台单二进制到 dist/
+make test         # Go vet, Go tests, JS syntax and frontend tests (Node.js)
+make race         # Go race detector
+sh tests/install.sh
+make cross-build  # Six release binaries in dist/
 ```
 
-## 安全边界与免责声明
+Run `pwsh -File tests/install.ps1` on Windows. Both installer tests use local fixtures.
 
-- 服务强制仅绑定回环地址，写接口校验 `Host` 与 `Origin`，无远端监听或凭据下载接口；但本机未设独立登录密码，请在可信单用户环境运行。
-- 本工具仅用于管理你本人合法拥有的本地 `CODEX_HOME` 目录、配置与官方 Codex CLI 状态，不解析或托管令牌，不提供代理池或绕过平台限制的功能。使用多账号与自动调度功能时请自行遵守对应服务条款。
-
-## License
-
-[MIT](LICENSE)
+[MIT License](./LICENSE)

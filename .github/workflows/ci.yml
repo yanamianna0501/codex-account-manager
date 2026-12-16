@@ -21,6 +21,13 @@ jobs:
           node-version: '22'
       - run: go vet ./...
       - run: go test -race -count=1 ./...
+      - name: Test macOS and Linux installer offline
+        if: runner.os != 'Windows'
+        run: sh tests/install.sh
+      - name: Test Windows installer offline
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./tests/install.ps1
       - name: Check JavaScript and frontend behavior
         shell: bash
         run: |
