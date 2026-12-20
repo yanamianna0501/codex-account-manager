@@ -1,6 +1,7 @@
 package service
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -10,6 +11,24 @@ import (
 	tk "github.com/yanamianna0501/codex-account-manager/internal/testkit"
 	"github.com/yanamianna0501/codex-account-manager/internal/wire"
 )
+
+func TestLegacyAccountNameRemainsVerbatim(t *testing.T) {
+	s := fixture(t)
+	for _, slot := range []string{"acc1", "acc2", "acc3"} {
+		tk.Empty(t, filepath.Join(s.P.Slot(slot), "auth.json"), 0)
+	}
+	s.probe = func(string, float64) M { return M{"loggedIn": true, "accountId": "legacy-id"} }
+	key := wire.Hash("legacy-id")
+	file := filepath.Join(s.P.ManagerConfig(), "account_names.json")
+	tk.Must(t, paths.Private(s.P.ManagerConfig()))
+	raw, err := json.Marshal(map[string]string{key: "旧槽位名"})
+	tk.Must(t, err)
+	tk.Write(t, file, string(raw)+"\n")
+	data, err := s.Overview(true, "acc2", false)
+	tk.Must(t, err)
+	tk.Equal(t, data["accountName"], "旧槽位名")
+	tk.Equal(t, tk.Text(t, file), string(raw)+"\n")
+}
 
 func TestAccountNamesFollowLogin(t *testing.T) {
 	s := fixture(t)
@@ -38,7 +57,8 @@ func TestAccountNamesFollowLogin(t *testing.T) {
 		tk.Equal(t, got, want)
 		return refs
 	}
-	refs := check(s, map[string]string{"acc1": "acc1", "acc2": "acc2", "acc3": "acc3"})
+	refs := check(s, map[string]string{"acc1": "", "acc2": "", "acc3": ""})
+	tk.Equal(t, paths.Exists(filepath.Join(s.P.ManagerConfig(), "account_names.json")), false)
 	_, err := s.SetAccountName("acc2", refs["acc2"], "  工作号  ")
 	tk.Must(t, err)
 	swap := func(slot string) {
@@ -51,16 +71,16 @@ func TestAccountNamesFollowLogin(t *testing.T) {
 	// The old editor cannot rename the incoming account on a reused slot.
 	_, err = s.SetAccountName("acc2", refs["acc2"], "错位")
 	tk.Code(t, err, 409)
-	after := check(s, map[string]string{"acc1": "工作号", "acc2": "acc1", "acc3": "acc3"})
+	after := check(s, map[string]string{"acc1": "工作号", "acc2": "", "acc3": ""})
 	tk.Equal(t, after["acc1"], refs["acc2"])
 	swap("acc3")
-	check(s, map[string]string{"acc1": "acc3", "acc2": "acc1", "acc3": "工作号"})
+	check(s, map[string]string{"acc1": "", "acc2": "", "acc3": "工作号"})
 	_, err = s.Activate("acc3", "copy", false)
 	tk.Must(t, err)
 	ids["acc1"] = ids["acc3"]
 	_, err = s.SetAccountName("acc1", refs["acc2"], "两端共用")
 	tk.Must(t, err)
-	check(s, map[string]string{"acc1": "两端共用", "acc2": "acc1", "acc3": "两端共用"})
+	check(s, map[string]string{"acc1": "两端共用", "acc2": "", "acc3": "两端共用"})
 	_, err = s.Rename("acc3", "work")
 	tk.Must(t, err)
 	ids["work"] = ids["acc3"]
@@ -71,7 +91,7 @@ func TestAccountNamesFollowLogin(t *testing.T) {
 	again := New(s.P)
 	defer again.Close()
 	again.probe = s.probe
-	check(again, map[string]string{"acc1": "两端共用", "acc2": "acc1", "work": "两端共用"})
+	check(again, map[string]string{"acc1": "两端共用", "acc2": "", "work": "两端共用"})
 	tk.Equal(t, tk.Text(t, file), before)
 }
 

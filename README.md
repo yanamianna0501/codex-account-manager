@@ -80,17 +80,24 @@ Open [127.0.0.1:4319](http://127.0.0.1:4319/) if the browser doesn’t start. Ke
 
 ### 3. Add a slot and check quota
 
-A **slot** is a named `CODEX_HOME` directory. The manager discovers `acc1` in `~/.codex` and additional slots in `~/.codex-<slot>`.
+A **slot** is a directory-backed `CODEX_HOME`. The manager discovers the default slot `acc1` in `~/.codex` and additional slots in `~/.codex-<slot>`. New slots may omit the directory name. The service allocates the next free `accN` starting at `acc2`, skipping on-disk aliases and disabled slots. Account names are written to `account_names.json` only when you supply a name. Clearing a name removes that entry and restores the automatic display.
 
-1. Press **N** (新建槽位), name the slot `work`, and choose a model and reasoning effort. Choose the default service tier, `priority` or `flex`, and optionally share the default `AGENTS.md` and `rules`.
-2. Choose **立即登录** and sign in through the browser or a device code. Press **R** (刷新全部) to refresh all cards. Expand **用量统计** for the 14-day token chart, peak day and streaks when the CLI provides usage data.
-3. Click the copy icon beside the slot path and run the copied command in a terminal. On macOS/Linux the command for `work` is `CODEX_HOME=~/.codex-work codex`.
+1. Press **N** (新建槽位), let the manager allocate a directory, and choose a model and reasoning effort. Choose the default service tier, `priority` or `flex`, and optionally share the default `AGENTS.md` and `rules`.
+2. Choose **立即登录** and sign in through the browser or a device code. Both flows offer a copyable authorization or verification link. Enter an optional display name before authorization. Leaving it blank preserves an existing name or prompts you to name a new account, with a skip option. Press **R** (刷新全部) to refresh all cards. Expand **用量统计** for the 14-day token chart, peak day and streaks when the CLI provides usage data.
+3. Click the copy icon beside `CODEX_HOME` and run the copied command in a terminal. On macOS/Linux the command for `work` is `CODEX_HOME=~/.codex-work codex`.
 
 **Batch Import & Guided Login** (批量导入登录, **I**) accepts one `email----password----2FA` per line. Preview new or signed-out slots, then authorize them one at a time in a fresh private window or with a device code. Base32 keys and `otpauth://totp/` URIs generate live codes locally. The queue pauses for mismatches, non-email accounts, duplicates and sign-in warnings. Single-slot sign-in also accepts a pasted credential and shows a live code.
 
 The dashboard processes pasted credentials locally. Manager API requests exclude passwords and 2FA secrets. Slot names, including any chosen email prefix, are sent. Closing the dialog clears the fields and import state. JavaScript cannot guarantee immediate memory erasure. Anything you copy can remain in your system clipboard or clipboard history.
 
 **Sharing your screen?** Press **P** (隐私) to mask emails, workspaces and home paths on cards and confirmation dialogs. The browser remembers this setting. Copied commands and the raw TOML editor still show full values.
+
+## Account tools and conversations
+
+- Filter accounts by tags and search notes. **趋势** plots remaining five-hour and weekly quota over 24 hours, 7 days or 30 days. **额度告警** supports thresholds, estimated exhaustion, background polling and optional browser notifications.
+- **维护与历史** lets you export or delete unlinked records, review switches and balancing runs, diagnose leases, preview expired lease cleanup and inspect Dispatch failures and cooldowns.
+- **对话** searches active or archived CLI conversations across accounts. Select one account for pagination. Details load metadata first. **加载消息摘要** requests short user and assistant excerpts. Privacy mode hides working directories and masks titles.
+- Rename, archive or restore a conversation. Permanent deletion requires confirmation. Active or unknown leases block archive, restore and deletion. **复制命令** copies a CLI resume or Dispatch resume/fork command without running it. Dispatch uses a unique, valid display name when possible and falls back to the physical key.
 
 ## Choose the next CLI slot
 
@@ -111,9 +118,9 @@ Duplicate detection uses account ID, falling back to lowercase email and workspa
 
 ## Switch the desktop app
 
-The card heading shows the **physical slot** used by routing, configuration and deletion. **App · ~/.codex** marks `acc1`. **改槽位名** moves the directory.
+The card heading leads with the **account identity**. An unset name falls back to a privacy-aware email or “Unnamed account”, while an empty or signed-out slot shows “Empty slot”. Cards, dialogs and logs identify accounts by name and priority rank. The default account is marked **默认**. Directory names and aliases remain searchable and continue to work as API and Dispatch keys. **改账号名** changes the account label. **Advanced: rename folder** is the separate action that moves the directory.
 
-The **account display name** appears below the heading and initially defaults to the slot name. Click the pencil to set or edit this local label. It follows the account across swaps, copies, restarts and slot renames. All slots with the same account share the name.
+Use **改账号名** to set or edit the local account label, or clear it to restore the automatic display. It follows the account across swaps, copies, restarts and slot renames. All slots with the same account share the name.
 
 On a signed-in secondary slot, choose **切到 App** and check the source and `acc1` identities. Only the local sign-in changes. Configuration, plugins, MCP servers and sessions stay in place.
 
@@ -134,7 +141,7 @@ Choose **批量配置**, select targets, then choose **保持原值** (keep), **
 - Normal reads reuse results for 60 seconds. Refreshes run up to four probes concurrently. The dashboard schedules a refresh 6–10 seconds after a quota reset.
 - A failed probe can show the last good quota with a stale marker and error. Offline rollout snapshots must be at most 24 hours old and cannot predate the last switch. Run `codex-account-manager doctor --refresh --json` to inspect each slot’s source and errors.
 - If switching is blocked, wait for active jobs and logins to finish. A source using `keyring` must switch to `file` storage and sign in again. A keyring-backed `acc1` can only receive a copy when local credentials already exist.
-- `acc1` and its aliases are protected from reinitialization, renaming and deletion. Use the real directory for login, logout and switching. Renaming a secondary slot migrates routing state and configuration backups. Deletion requires the exact name and stops on logout failure or remaining protected credentials.
+- `acc1` and its aliases are protected from reinitialization, renaming and deletion. Use the real directory for login, logout and switching. Renaming a secondary slot migrates routing state and configuration backups. Deletion requires typing **删除** in the dashboard and stops on logout failure or remaining protected credentials.
 
 </details>
 
@@ -181,6 +188,9 @@ The dashboard sends the latest `routingVersion` as `expectedRoutingVersion` for 
 | Endpoint | Purpose |
 | --- | --- |
 | `GET /api/health` · `GET /api/overview?refresh=0` | Health, routing, duplicates, switch warnings and quota sources. Use `refresh=1` to probe again. |
+| `GET /api/sessions` | Optional `slot`, `archived=0/1`, `q`, single-account `cursor` and `limit` (1–100 per account, default 30). Returns `items`, `errors` and `nextCursor`. |
+| `GET /api/slots/<slot>/sessions/<uuid>` | Metadata by default. Add `includeTurns=1` for bounded text excerpts. |
+| `PUT …/sessions/<uuid>/name` · `POST …/sessions/<uuid>/{archive,unarchive}` · `DELETE …/sessions/<uuid>` | Rename with `{"name":"…"}`, archive, restore or permanently delete. |
 | `GET /api/routing/state` | Routing version, order, saved and effective preference, unavailability reason, cooldowns, disabled slots, lease diagnostics and auto-balance status. No RPC probes. |
 | `GET /api/auto-balance` · `PUT /api/auto-balance` · `POST /api/auto-balance/run` | Read or save settings, or run once |
 | `POST /api/config/batch-quick/preview` · `POST /api/config/batch-quick` | The dashboard previews diffs and applies with per-slot `revisions`. Check `items` even on HTTP 400 when all slots fail. |

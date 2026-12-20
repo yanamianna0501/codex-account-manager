@@ -298,6 +298,17 @@ func (s State) Snapshot(includeLeases bool) (M, error) {
 	}
 	for _, item := range slots {
 		slices.Sort(item["aliases"].([]string))
+		// Dispatch v2 keys cooldowns by directory identity, including after rename.
+		id := wire.Str(item["identity"])
+		cd, _ := cooldownDetail(filepath.Join(s.Cooldowns, id+".json"), id, observedAt)
+		if cd != nil {
+			cur := wire.Obj(item["cooldown"])
+			if cur == nil || cd["until"].(int64) >= cur["until"].(int64) {
+				name := wire.Str(item["slot"])
+				item["cooldown"], cooldowns[name] = cd, cd
+				stamps[name] = [2]int64{cd["until"].(int64), cd["recordedAt"].(int64)}
+			}
+		}
 	}
 	off := []string{}
 	for name := range disabled {

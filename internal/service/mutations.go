@@ -331,7 +331,7 @@ func (s *Service) Rename(slot, target string) (M, error) {
 	}
 	dest := s.P.Slot(target)
 	if paths.Exists(dest) || s.P.Protected(target) {
-		return nil, wire.Bad("目标槽位或目录已存在或被主账号占用")
+		return nil, wire.Bad("目标槽位或目录已存在或被默认槽位占用")
 	}
 	change, e := s.State.PrepareChange(slot, target, id)
 	if e != nil {

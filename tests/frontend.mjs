@@ -8,6 +8,7 @@ const nodes = new Map()
 const countdown = {dataset:{until:Math.floor(Date.now()/1000)+90000}}
 globalThis.document = {
   querySelector(key) {
+    if (key==='#modal[open] .dialog-toasts') return nodes.get('#modal')?.open ? nodes.get('#toasts') : null
     if (!nodes.has(key)) nodes.set(key,{value:''})
     return nodes.get(key)
   },
@@ -32,24 +33,24 @@ assert.match(html,/data-action="logout"[^>]+>.*登出<\/button>/)
 assert.doesNotMatch(html,/data-action="logout"[^>]+disabled/)
 assert.equal(get('#quota-sort').disabled,true)
 assert.equal(get('#quota-sort-mode').disabled,true)
-assert.match(html,/<h3>槽位 acc1<\/h3>/)
+assert.match(html,/<h3><bdi>user@example\.invalid<\/bdi><\/h3>/)
 assert.doesNotMatch(html,/<summary[^>]*>.*租约 0/)
 assert.match(html,/租约 0<\/span>/)
 assert.match(get('#quota-sort').title,/CODEX_PRIORITY/)
 const [primary,normal]=html.split('</article>')
-for (const [action,label] of [['rename','改槽位名'],['delete','删除']]) {
+for (const [action,label] of [['rename','高级：改目录名'],['delete','删除']]) {
   const tag=new RegExp('<button [^>]*data-action="'+action+'"[^>]*>.*?</button>')
   const locked=primary.match(tag)[0]
   const enabled=normal.match(tag)[0]
   assert.match(locked,/aria-label="默认目录 ~\/\.codex 受保护，禁止重命名或删除" title="默认目录 ~\/\.codex 受保护，禁止重命名或删除" disabled/)
   assert.ok(locked.includes(icon('lock')+label))
   assert.ok(enabled.includes(label+'</button>'))
-  assert.doesNotMatch(enabled,/disabled|主账号受保护/)
+assert.doesNotMatch(enabled,/disabled|默认槽位受保护/)
 }
 assert.deepEqual([...normal.split('class="controls"')[1].matchAll(/data-action="([^"]+)"/g)].map(m=>m[1]),
   ['up','down','pin','enable','rename','config','refresh','login','delete'])
-assert.match(primary,/默认主目录/)
-assert.match(primary,/App · ~\/\.codex/)
+assert.match(primary,/默认槽位/)
+assert.match(primary,/默认 · ~\/\.codex/)
 assert.doesNotMatch(normal,/data-action="account-name"/)
 assert.ok(primary.includes(icon('logout')+'登出'))
 assert.ok(primary.includes(icon('login')+'重新登录'))
@@ -137,6 +138,8 @@ for (const [loggedIn,autoLogout,deleteBackups] of [[true,false,false],[false,tru
   deleteSlot({...slot,loggedIn},()=>reloads++)
   assert.ok(modal.innerHTML.includes(`name="autoLogout"${loggedIn!==false?' checked':''}>删除前自动通过 Codex 登出该槽位`))
   assert.ok(button.disabled)
+  assert.match(modal.innerHTML,/输入 删除 确认永久删除/)
+  assert.doesNotMatch(modal.innerHTML,/\.codex-work|>work</)
   assert.equal(button.className,'danger')
   assert.match(modal.innerHTML,/user@example.invalid · business/)
   assert.match(modal.innerHTML,/name="deleteBackups">同时删除该槽位的配置历史备份/)
@@ -146,7 +149,7 @@ for (const [loggedIn,autoLogout,deleteBackups] of [[true,false,false],[false,tru
     await submit()
     assert.equal(requests.length,0)
   }
-  type('work')
+  type('删除')
   assert.equal(button.disabled,false)
   form.confirmSlot=input.value
   form.autoLogout=autoLogout
@@ -193,7 +196,7 @@ function masked(html) {
   assert.match(html,/已隐藏工作区/)
 }
 masked(get('#cards').innerHTML)
-assert.match(get('#cards').innerHTML,/~\/\.codex-work/)
+assert.doesNotMatch(get('#cards').innerHTML,/\.codex-work/)
 assert.match(get('#cards').innerHTML,/~\/\.codex</)
 deleteSlot(alice,()=>{})
 masked(modal.innerHTML)
@@ -204,7 +207,7 @@ for (const [mode,restartDaemon] of [['swap',false],['copy',true]]) {
   activateDefault(alice,state,value=>refreshed.push(value))
   assert.ok(modal.open)
   masked(modal.innerHTML)
-  assert.match(modal.innerHTML,/acc1 · ~\/\.codex/)
+  assert.match(modal.innerHTML,/App · 默认 · ~\/\.codex/)
   assert.match(modal.innerHTML,/name="mode" value="swap" checked/)
   assert.match(modal.innerHTML,/name="mode" value="copy">/)
   assert.match(modal.innerHTML,/name="restartDaemon">/)
@@ -216,7 +219,7 @@ for (const [mode,restartDaemon] of [['swap',false],['copy',true]]) {
 }
 assert.deepEqual(refreshed,[true,true])
 activateDefault(slot,state,()=>{})
-assert.match(modal.innerHTML,/当前主目录 acc1 与该槽位已登录同一账号/)
+assert.match(modal.innerHTML,/默认账号与所选账号已登录同一账号/)
 activateDefault({...alice,accountId:'same'},{slots:[{...base,accountId:'same'}]},()=>{})
 assert.match(modal.innerHTML,/已登录同一账号/)
 activateDefault({...slot,accountId:'other'},{slots:[{...base,accountId:'same'}]},()=>{})
@@ -289,7 +292,7 @@ assert.match(get('#notice').textContent,/已回滚/)
 const keyring={config:{quick:{cli_auth_credentials_store:'keyring'}}}
 activateDefault({...alice,...keyring},{slots:[{...base,...keyring}]},()=>{})
 assert.match(modal.innerHTML,/来源槽位使用系统钥匙串（keyring）/)
-assert.match(modal.innerHTML,/acc1 使用系统钥匙串（keyring）/)
+assert.match(modal.innerHTML,/默认账号使用系统钥匙串（keyring）/)
 assert.match(modal.innerHTML,/value="swap" disabled/)
 assert.match(modal.innerHTML,/value="copy" disabled/)
 assert.ok(button.disabled)
@@ -336,9 +339,9 @@ const twins={...state,autoBalance,slots:[
   {...alice,...quota('third',1,25),canonical:'third',source:'rollout_cache'}],
   duplicateGroups:[{groupId:'pair',slots:['acc1','work'],enabledSlots:['acc1','work'],activeConflict:true}]}
 render(twins)
-assert.match(get('#cards').innerHTML,/badge amber" title="多个启用槽位登录了同一 ChatGPT 账号.*与 work 同账号/)
+assert.match(get('#cards').innerHTML,/badge amber" title="多个启用槽位登录了同一 ChatGPT 账号.*与 .* #2 同账号/)
 assert.equal(get('#dup-banner').hidden,false)
-assert.match(get('#dup-banner').innerHTML,/同账号冲突：.*acc1 与 work.*共享额度池/)
+assert.match(get('#dup-banner').innerHTML,/同账号冲突：.*#1 与 .*#2.*共享额度池/)
 assert.match(get('#dup-banner').innerHTML,/禁用冗余槽位/)
 assert.match(get('#metrics').innerHTML,/5 小时平均剩余<\/small><strong>69%/)
 assert.match(get('#metrics').innerHTML,/每周平均剩余<\/small><strong>45%/)
@@ -348,8 +351,8 @@ assert.match(get('#auto-balance').title,/5 小时剩余优先.*上次运行/)
 render({...twins,slots:[{...twins.slots[0],duplicateEnabledPeers:[]},{...twins.slots[1],disabled:true}],
   duplicateGroups:[{...twins.duplicateGroups[0],activeConflict:false,enabledSlots:['acc1']}]})
 assert.equal(get('#dup-banner').hidden,true)
-assert.match(get('#cards').innerHTML,/badge neutral">与已禁用的 work 同账号/)
-assert.match(get('#cards').innerHTML,/badge neutral">与 acc1 同账号（本槽位已禁用）/)
+assert.match(get('#cards').innerHTML,/badge neutral">与已禁用的 .* #2 同账号/)
+assert.match(get('#cards').innerHTML,/badge neutral">与 .* #1 同账号（本槽位已禁用）/)
 
 // Model the enabled controls sent by FormData for both new dialogs.
 const controls=new Map(), originalQuery=modal.querySelector, originalFormData=globalThis.FormData
@@ -371,7 +374,7 @@ assert.match(modal.innerHTML,/value="weeklyReset">周重置优先/)
 assert.match(modal.innerHTML,/name="enabled" checked/)
 assert.match(modal.innerHTML,/value="300" selected>5 分钟/)
 assert.match(modal.innerHTML,/综合剩余（5h 65% \+ 周 35%）/)
-assert.match(get('#balance-status').innerHTML,/acc1 → work/)
+assert.match(get('#balance-status').innerHTML,/#1 → .* #2/)
 assert.match(get('#balance-status').innerHTML,/已更新优先级/)
 await run.onclick()
 assert.deepEqual(requests.pop(),['/api/auto-balance/run','POST',{expectedRoutingVersion:version}])
@@ -413,8 +416,8 @@ assert.equal(modal.className,'drawer')
 assert.match(modal.innerHTML,/批量修改配置/)
 assert.match(modal.innerHTML,/name="slots" value="acc1" checked/)
 assert.match(modal.innerHTML,/name="slots" value="work">/)
-assert.match(modal.innerHTML,/app-target.*\n.*App 主槽位/)
-assert.match(modal.innerHTML,/槽位 work · 账号 pix4/)
+assert.match(modal.innerHTML,/app-target.*\n.*App 默认槽位/)
+assert.match(modal.innerHTML,/pix4 #2/)
 assert.match(modal.innerHTML,/value="keep">保持原值.*value="set">设置.*value="delete">删除/)
 assert.doesNotMatch(modal.innerHTML,/batch-note[^<]*acc1/)
 assert.ok(button.disabled && preview.disabled)
@@ -442,7 +445,7 @@ assert.deepEqual(requests.pop(),['/api/config/batch-quick/preview','POST',select
 assert.match(batchPanel.innerHTML,/1 个槽位无变化/)
 assert.match(batchPanel.innerHTML,/&lt;before&gt;.*→.*new-model/)
 assert.match(batchPanel.innerHTML,/priority.*→.*删除/)
-assert.match(batchPanel.innerHTML,/槽位 work · 账号 pix4/)
+assert.match(batchPanel.innerHTML,/pix4 #2/)
 for (const invalidate of [model.oninput,modes[0].onchange,boxes[1].onchange]) {
   invalidate()
   assert.ok(button.disabled)
@@ -455,7 +458,7 @@ await submit()
 assert.deepEqual(requests.pop(),['/api/config/batch-quick','POST',
   {...selection,revisions:{acc1:'a'.repeat(64),work:'b'.repeat(64)}}])
 assert.ok(modal.open && button.disabled)
-assert.match(batchPanel.innerHTML,/created.*备份清理失败.*槽位 work · 账号 pix4.*failed.*配置异常.*仅重试失败项/s)
+assert.match(batchPanel.innerHTML,/created.*备份清理失败.*pix4 #2.*failed.*配置异常.*仅重试失败项/s)
 await retry.onclick()
 assert.deepEqual(boxes.map(b=>b.checked),[false,true])
 assert.deepEqual(requests.pop()[2],{...selection,slots:['work']})
@@ -553,7 +556,7 @@ assert.equal(requests.at(-1)[0],'/api/overview?refresh=0')
 assert.equal(modal.open,false)
 assert.equal(messages.at(-1),'已恢复自动估算')
 delete alice.accountAge
-// Physical slots lead, account labels follow the signed-in identity.
+// Physical names are searchable, but never used as visible badges.
 Object.assign(alice,{accountName:'月光 <工作>',accountRef:'0123456789abcdef'})
 Object.assign(base,{accountName:'主账号',accountRef:'fedcba9876543210'})
 get('#search').value='月光'
@@ -561,25 +564,25 @@ render(state)
 assert.equal(get('#count').textContent,1)
 assert.match(get('#cards').innerHTML,/data-slot="work"/)
 assert.match(get('#cards').innerHTML,/<bdi>月光 &lt;工作&gt;<\/bdi>/)
-assert.match(get('#cards').innerHTML,/<h3>槽位 work<\/h3>.*账号 <bdi>月光/s)
+assert.doesNotMatch(get('#cards').innerHTML,/slot-badge|\.codex-work|>work</)
 assert.doesNotMatch(get('#cards').innerHTML,/<工作>/)
 get('#search').value=''
 render(state)
 await click('activate-default','work')
-assert.match(modal.innerHTML,/槽位 work<\/strong><small>账号 月光 &lt;工作&gt;/)
-assert.match(modal.innerHTML,/App · 槽位 acc1.*<small>账号 主账号/)
-assert.match(modal.innerHTML,/原 App 账号「主账号」移到槽位 work/)
+assert.match(modal.innerHTML,/月光 &lt;工作&gt; #2<\/strong>/)
+assert.match(modal.innerHTML,/App · 默认.*<strong>主账号 #1/)
+assert.match(modal.innerHTML,/原 App 账号「主账号」将与所选账号互换位置/)
 form.mode='swap'
 await submit()
 assert.deepEqual(requests.at(-2)[2],{mode:'swap',restartDaemon:form.restartDaemon,
   expectedAccountRef:alice.accountRef,expectedTargetAccountRef:base.accountRef})
 await click('logout','work')
-assert.match(modal.innerHTML,/登出 槽位 work · 账号 月光/)
+assert.match(modal.innerHTML,/登出 月光/)
 await submit()
 assert.deepEqual(requests.at(-2),['/api/slots/work/logout','POST',{expectedAccountRef:alice.accountRef}])
 await click('delete','work')
-type('work')
-form.confirmSlot='work'
+type('删除')
+form.confirmSlot='删除'
 await submit()
 assert.equal(requests.at(-2)[2].expectedAccountRef,alice.accountRef)
 await click('account-name','work')
@@ -587,7 +590,8 @@ masked(modal.innerHTML)
 assert.match(modal.innerHTML,/name="accountName" value="月光 &lt;工作&gt;"/)
 form.accountName='   '
 await submit()
-assert.equal(get('#form-error').textContent,'请输入账号显示名')
+assert.deepEqual(requests.at(-2),['/api/slots/work/account-name','PUT',{accountName:'',accountRef:alice.accountRef}])
+await click('account-name','work')
 form.accountName='  新名称  '
 await submit()
 assert.deepEqual(requests.at(-2),['/api/slots/work/account-name','PUT',{accountName:'新名称',accountRef:alice.accountRef}])
@@ -609,7 +613,7 @@ assert.equal(clipboard,alice.command)
 get('#quota-sort-mode').value='fiveHour'
 await click('quota-sort')
 assert.deepEqual(requests.at(-2),['/api/priority','PUT',{slots:['work','acc1'],expectedRoutingVersion:version}])
-assert.ok(messages.some(text=>text.includes('work → acc1')))
+assert.ok(messages.some(text=>/#2 → .* #1/.test(text)))
 await click('activate-default','work')
 masked(modal.innerHTML)
 await submit()
@@ -618,8 +622,8 @@ assert.ok(messages.includes('重启失败'))
 state.duplicateGroups=[...twins.duplicateGroups,
   {activeConflict:true,enabledSlots:['first','second','third']},{activeConflict:false,enabledSlots:['only']}]
 await click('disable-duplicates')
-assert.match(modal.innerHTML,/保留优先级最高的 acc1、first/)
-assert.match(modal.innerHTML,/将禁用 work、second、third/)
+assert.match(modal.innerHTML,/保留优先级最高的 .* #1、未知账号/)
+assert.match(modal.innerHTML,/将禁用 .* #2、未知账号、未知账号/)
 await submit()
 assert.deepEqual(requests.slice(-6,-1).filter(r=>r[1]==='POST'),['work','second','third'].map(name=>['/api/slots/'+name+'/disable','POST',{expectedRoutingVersion:version}]))
 assert.equal(requests.at(-1)[0],'/api/overview?refresh=0')
@@ -664,7 +668,7 @@ assert.equal(requests.length,polls)
 handlers.blur()
 await poll()
 assert.deepEqual(requests.slice(polls),[['/api/routing/state','GET']])
-assert.match(get('#routing').innerHTML,/首选 work · 暂不可用：冷却中/)
+assert.match(get('#routing').innerHTML,/首选 .* #1 · 暂不可用：冷却中/)
 assert.match(get('#metrics').innerHTML,/waiting.*冷却中/s)
 assert.match(get('#metrics').innerHTML,/租约未知 2/)
 assert.match(get('#notice').textContent,/租约未知 2.*自动均衡已开启/)
@@ -763,6 +767,9 @@ Date.now=realNow
 // RFC 6238 Appendix B, including an eight-digit result with a leading zero.
 const {decodeBase32,parseTotp,totp}=await import('../static/js/totp.js')
 const {parseAccounts,parseSingleCredential,assignSlots,targetSlot,loginWarning,wipe}=await import('../static/js/import_helper.js')
+const importedSlots=[{account:'a@example.invalid'},{account:'b@example.invalid'}]
+assignSlots(importedSlots,[{slot:'acc1',canonical:'acc1'},{slot:'acc2',canonical:'acc2'},{slot:'alias',canonical:'acc3',aliases:['acc3']}])
+assert.deepEqual(importedSlots.map(item=>item.slot),['acc4','acc5'])
 const seed='GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ'
 const uri='otpauth://totp/Example-Co:person-1@example.org?secret='+seed+'&issuer=A-B'
 const key=parseTotp(uri)
@@ -862,7 +869,7 @@ const singleText={value:''},singlePanel={replaceChildren(){this.innerHTML=''},in
 const auth=get('#auth')
 auth.querySelector=()=>({})
 auth.insertAdjacentHTML=(_,html)=>{auth.innerHTML=html+auth.innerHTML}
-const singles=new Map([['#single-import-text',singleText],['#single-delimiter',{value:'auto'}],
+const singles=new Map([['#login-setup',{replaceChildren(){}}],['[name=accountName]',{value:''}],['#single-import-text',singleText],['#single-delimiter',{value:'auto'}],
   ['#single-credentials',singlePanel],['#single-remaining',{}],['#single-progress',{}],['#single-factor',{}]])
 modal.querySelector=k=>singles.get(k) || originalQuery(k)
 const flush=()=>new Promise(resolve=>setImmediate(resolve))
@@ -879,7 +886,7 @@ globalThis.fetch=async (url,options)=>{
 login('work',()=>state,{...alice,accountName:'pix4'})
 await flush()
 assert.equal(modal.className,'login-dialog')
-assert.match(modal.innerHTML,/登录 槽位 work · 账号 pix4/)
+assert.match(modal.innerHTML,/登录 pix4/)
 assert.deepEqual(requests.at(-1),['/api/slots/work/login/start','POST',{mode:'chatgpt'}])
 singleText.value='bob|pw|'+seed
 singleText.oninput()
@@ -953,5 +960,322 @@ assert.match(queueAuth.innerHTML,/登录记录异常.*确认无误/s)
 await queueButton('again').onclick()
 assert.deepEqual(requests.at(-1),['/api/slots/fresh/logout','POST',{expectedAccountRef:'1234567890abcdef'}])
 await queueButton('failed').onclick()
-assert.match(queueElement('.body').innerHTML,/新建槽位.*仍保留在本机.*fresh/)
+assert.match(queueElement('.body').innerHTML,/新建槽位.*仍保留在本机.*第 1 项/)
 stop()
+
+// Both sign-in tabs keep their own normalized link, independent of the code.
+const loginTabs=[{},{}], authButtons=new Map()
+auth.querySelector=key=>{
+  if (!authButtons.has(key)) authButtons.set(key,{})
+  return authButtons.get(key)
+}
+modal.querySelectorAll=key=>key==='.tabs button'?loginTabs:[]
+modal.querySelector=k=>singles.get(k)||originalQuery(k)
+globalThis.fetch=async (url,options)=>{
+  const mode=JSON.parse(options.body).mode
+  const session=mode==='chatgpt'?{sessionId:'b',authUrl:'https://example.invalid?x=1&y=2'}:
+    {sessionId:'d',verificationUrl:'https://example.invalid/device',userCode:'TEST-CODE'}
+  return {ok:true,json:async()=>session}
+}
+login('work',()=>state,alice)
+await flush()
+assert.match(auth.innerHTML,/复制授权链接/)
+assert.match(auth.innerHTML,/x=1&amp;y=2/)
+const copyLink=()=>auth.querySelector('[data-action="copy-auth-url"]').onclick()
+await copyLink()
+assert.equal(clipboard,'https://example.invalid/?x=1&y=2')
+assert.equal(messages.at(-1),'已复制到剪贴板')
+await loginTabs[1].onclick()
+assert.match(auth.innerHTML,/复制设备码.*复制验证链接/s)
+await copyLink()
+assert.equal(clipboard,'https://example.invalid/device')
+await auth.querySelector('[data-action="code"]').onclick()
+assert.equal(clipboard,'TEST-CODE')
+const writeText=navigator.clipboard.writeText
+navigator.clipboard.writeText=async()=>{throw new Error('sensitive failure')}
+await copyLink()
+assert.match(messages.at(-1),/复制失败/)
+assert.doesNotMatch(messages.at(-1),/sensitive/)
+navigator.clipboard.writeText=writeText
+modal.oncancel({preventDefault(){}})
+await flush()
+
+// Real card actions, trend range requests and notification consent.
+const trendRanges=['24h','7d','30d'].map(range=>({dataset:{range},setAttribute(){}}))
+const maintenanceTabs=Array.from({length:5},(_,tab)=>({dataset:{tab}}))
+const trendContent={}, maintenanceContent={}, notifyToggle={}
+modal.querySelectorAll=k=>({'[data-range]':trendRanges,'[data-tab]':maintenanceTabs}[k]||[])
+modal.querySelector=k=>({'#trend-content':trendContent,'#maintenance-content':maintenanceContent,
+  '[name="browserNotify"]':notifyToggle}[k]||originalQuery(k))
+const alertConfig={enabled:true,browserNotify:false,fiveHourWarn:20,fiveHourCrit:5,weeklyWarn:25,
+  weeklyCrit:10,etaWarnMinutes:120,backgroundPollSec:0}
+const alertSlot={...alice,accountRef:'0123456789abcdef',loggedIn:true,quotaAlerts:{level:'crit',
+  reasons:['额度低 <test>'],fiveHourEta:{willExhaustBeforeReset:true,etaSec:600}}}
+const alertOverview={...state,slots:[alertSlot,{...alertSlot,slot:'alias'}],alerts:alertConfig}
+const timeSec=Math.floor(Date.now()/1000)
+const dispatchData={logs:[{created_at:'2026-01-01T00:00:00Z',final_exit_code:7,stderr:'private',
+  attempts:[{slot:'work',mode:'exec',classification:'soft_quota',reason:'<reason>',scope:'account',
+    http_status:429,duration_sec:1.25,stdout:'private'}]}],
+  cooldowns:[{slot:'work',category:'hard_auth',reason:'bad@example.invalid',scope:'account',until:timeSec+600}]}
+globalThis.fetch=async (url,options)=>{
+  requests.push([url,options.method,options.body && JSON.parse(options.body)])
+  if (url.endsWith('/alerts') && options.method==='PUT') Object.assign(alertConfig,JSON.parse(options.body))
+  const value=url.includes('overview')?alertOverview:url.endsWith('/alerts')?alertConfig:
+    url.includes('quota-history')?{samples:[{at:timeSec-1200,fiveUsed:10,weekUsed:65},
+      {at:timeSec-120,fiveUsed:30,weekUsed:80}],accountName:'hidden@example.invalid',digest:'f'.repeat(64)}:
+    url.endsWith('dispatch-logs')?dispatchData:{entries:[]}
+  return {ok:true,json:async()=>value}
+}
+const phaseFetch=globalThis.fetch
+let permissionRequests=0
+const notifications=[]
+window.Notification=class {
+  static permission='default'
+  static async requestPermission(){permissionRequests++;return this.permission='granted'}
+  constructor(title,options){notifications.push([title,options])}
+}
+setPrivacy(true)
+await reload()
+assert.match(get('#cards').innerHTML,/quota-alert rose.*严重.*10 分钟后耗尽/)
+assert.match(get('#cards').innerHTML,/额度低 &lt;test&gt;/)
+assert.match(get('#cards').innerHTML,/data-action="trend"/)
+render({...state,slots:[{...alertSlot,cooldown:{until:timeSec+60,reason:'<limit>',scope:'account'}}]})
+assert.match(get('#cards').innerHTML,/&lt;limit&gt; · account/)
+assert.doesNotMatch(get('#cards').innerHTML,/quota-alert/)
+await click('trend','work')
+assert.equal(requests.at(-1)[0],'/api/slots/work/quota-history?range=7d')
+assert.match(modal.innerHTML,/额度趋势.*#1/)
+assert.match(trendContent.innerHTML,/<svg class="quota-chart".*<polyline.*<title>.*5 小时剩余 90%.*<polyline.*每周剩余 20%/s)
+assert.doesNotMatch(modal.innerHTML+trendContent.innerHTML,/work|sample_member|f{64}|NaN|Infinity/)
+for (const b of trendRanges) {
+  await b.onclick()
+  assert.ok(requests.at(-1)[0].endsWith('range='+b.dataset.range))
+  assert.equal(b.className,'selected')
+}
+modal.oncancel({preventDefault(){}})
+await click('alerts')
+assert.match(modal.innerHTML,/额度告警.*5 小时预警.*每周严重.*预计耗尽提醒.*后台轮询.*浏览器通知/s)
+assert.equal(permissionRequests,0)
+assert.equal(notifications.length,0)
+notifyToggle.checked=true
+await notifyToggle.onchange()
+assert.equal(permissionRequests,1)
+Object.assign(form,alertConfig,{browserNotify:true,backgroundPollSec:'600'})
+await submit()
+assert.deepEqual(requests.at(-2),['/api/alerts','PUT',{...alertConfig,browserNotify:true,backgroundPollSec:600}])
+await reload()
+assert.equal(notifications.length,1)
+alertSlot.quotaAlerts.level='warn'
+await reload()
+assert.equal(notifications.length,2)
+assert.match(get('#cards').innerHTML,/quota-alert amber.*预警/)
+Date.now=()=>realNow()+1800001
+await reload()
+Date.now=realNow
+assert.equal(notifications.length,3)
+document.hidden=true
+alertOverview.pollRevision=1
+globalThis.fetch=async (url,options)=>{
+  requests.push([url,options.method])
+  return {ok:true,json:async()=>url.endsWith('routing/state')?{pollRevision:2}:{...alertOverview,pollRevision:2}}
+}
+await poll()
+assert.deepEqual(requests.slice(-2).map(r=>r[0]),['/api/routing/state','/api/overview?refresh=0'])
+document.hidden=false
+globalThis.fetch=phaseFetch
+alertSlot.quotaAlerts.level='ok'
+await reload()
+assert.match(get('#cards').innerHTML,/quota-alert amber.*10 分钟后耗尽/)
+await click('maintenance')
+assert.match(modal.innerHTML,/data-tab="4".*Dispatch 日志/)
+await maintenanceTabs[4].onclick()
+assert.equal(requests.at(-1)[0],'/api/maintenance/dispatch-logs')
+assert.match(maintenanceContent.innerHTML,/当前冷却.*hard_auth.*退出码 7.*exec.*soft_quota.*&lt;reason&gt;.*account.*429.*1\.25/s)
+assert.doesNotMatch(maintenanceContent.innerHTML,/private|stdout|stderr|<reason>|bad@example/)
+assert.match(maintenanceContent.innerHTML,/账号 #1/)
+assert.doesNotMatch(maintenanceContent.innerHTML,/>work</)
+modal.oncancel({preventDefault(){}})
+
+// A physical key remains searchable, including aliases, without being displayed.
+const physical=[
+  {...base,slot:'pix3',canonical:'pix3',aliases:['upi2'],accountName:'测试 <团队>',home:'/demo/.codex-pix3'},
+  {...base,slot:'acc2',canonical:'acc2',accountName:'另一个',home:'/demo/.codex-acc2'}
+]
+const physicalOverview={...state,slots:physical,order:['pix3','acc2'],preferred:'upi2',duplicateGroups:[]}
+for (const q of ['','pix3','acc2','upi2']) {
+  get('#search').value=q
+  render(physicalOverview)
+  assert.equal(get('#count').textContent,q?1:2)
+  const cards=get('#cards').innerHTML.replace(/data-slot="[^"]+"/g,'')
+  assert.doesNotMatch(cards+get('#routing').innerHTML+get('#metrics').innerHTML,/pix3|acc2|upi2|slot-badge/)
+  assert.match(cards,/data-action="sessions"/)
+}
+get('#search').value=''
+const reports={
+  'switch-journal':{entries:[{slot:'upi2',stage:'done'}]},
+  'auto-balance-history':{history:[{order:['pix3','acc2','retired']}]},
+  leases:{unknown:[{slot:'pix3',file:'pix3.lease'}],counts:{unknown:1}},
+  'dispatch-logs':{cooldowns:[{slot:'acc2'}],logs:[{attempts:[{slot:'pix3'}]}]}
+}
+globalThis.fetch=async url=>({ok:true,json:async()=>url.includes('overview')?physicalOverview:reports[url.split('/').at(-1)]||{}})
+await reload()
+await click('maintenance')
+for (const tab of maintenanceTabs.slice(1)) {
+  await tab.onclick()
+  assert.match(maintenanceContent.innerHTML,/测试 &lt;团队&gt; #1/)
+  assert.doesNotMatch(maintenanceContent.innerHTML,/pix3|acc2|upi2|<团队>/)
+  if (tab.dataset.tab===2) assert.match(maintenanceContent.innerHTML,/另一个 #2 → retired/)
+}
+modal.oncancel({preventDefault(){}})
+
+// Drive the drawer through the same click handlers used by the header and cards.
+const drawerNodes=new Map()
+function drawerNode(key) {
+  if (!drawerNodes.has(key)) drawerNodes.set(key,{value:'',dataset:{},setAttribute(){},focus(){this.focused=true}})
+  return drawerNodes.get(key)
+}
+modal.querySelector=key=>key==='form'?form:drawerNode(key)
+const list=drawerNode('#session-results'), more=drawerNode('#session-more')
+const accountFilter=drawerNode('#session-account'),queryFilter=drawerNode('#session-search')
+const sessionID='12345678-90ab-cdef-abcd-0123456789ab'
+const sessionPath='/api/slots/pix3/sessions/'+sessionID
+const conversation={id:sessionID,slot:'pix3',rank:1,name:'<Title> /Users/private/new alice@example.invalid',cwd:'/secret/project',
+  model:'<model>',tokensUsed:0,updatedAt:timeSec,resumeCmd:'CODEX_HOME=hidden codex resume '+sessionID,
+  dispatchResumeCmd:'dispatch.sh codex --resume-id '+sessionID,dispatchForkCmd:'dispatch.sh codex --fork '+sessionID}
+globalThis.fetch=async (url,options)=>{
+  requests.push([url,options.method,options.body && JSON.parse(options.body)])
+  const data=url.startsWith('/api/sessions?')?{items:[{...conversation,archived:url.includes('archived=1')}],
+    nextCursor:url.includes('cursor=&')?'next+/':'',errors:[{slot:'acc2',rank:2,error:'<offline>'}]}:
+    {thread:{...conversation,turns:[{items:[{type:'agentMessage',text:'<script> '+ 'a'.repeat(2000)+'hidden-tail'}]}]}}
+  return {ok:true,json:async()=>data}
+}
+assert.match(get('#actions').innerHTML,/data-action="sessions"/)
+await click('sessions')
+assert.match(modal.className,/drawer/)
+assert.match(modal.innerHTML,/全部账号.*测试 &lt;团队&gt; #1.*另一个 #2/s)
+assert.match(modal.innerHTML,/活跃.*已归档.*搜索对话.*刷新/s)
+assert.equal(more.hidden,true)
+assert.match(list.innerHTML,/测试 &lt;团队&gt; #1.*&lt;Title&gt;.*&lt;model&gt; · 0 tokens.*已隐藏工作目录.*复制命令/s)
+assert.doesNotMatch(list.innerHTML,/pix3|private|secret|alice@|<Title>|CODEX_HOME/)
+assert.match(drawerNode('#session-notice').innerHTML,/另一个 #2 · &lt;offline&gt;/)
+modal.oncancel({preventDefault(){}})
+accountFilter.value='pix3'
+await click('sessions','pix3')
+assert.match(modal.innerHTML,/value="pix3" selected/)
+assert.match(requests.at(-1)[0],/slot=pix3&archived=0/)
+assert.equal(more.hidden,false)
+await more.onclick()
+assert.match(requests.at(-1)[0],/cursor=next%2B%2F/)
+assert.equal(more.hidden,true)
+queryFilter.value='a & b'
+await drawerNode('[data-session="refresh"]').onclick()
+assert.match(requests.at(-1)[0],/q=a\+%26\+b&cursor=&limit=30/)
+const inline=drawerNode('.session-panel')
+inline.querySelector=drawerNode
+const article={dataset:{index:'0'},querySelector:()=>inline}
+async function sessionAction(session) {
+  const b={dataset:{session},closest:()=>article}
+  await list.onclick({target:{closest:()=>b}})
+}
+await sessionAction('detail')
+assert.equal(requests.at(-1)[0],sessionPath+'?includeTurns=0')
+assert.match(inline.innerHTML,/加载消息摘要/)
+assert.doesNotMatch(inline.innerHTML,/script|secret/)
+await sessionAction('messages')
+assert.equal(requests.at(-1)[0],sessionPath+'?includeTurns=1')
+assert.match(inline.innerHTML,/&lt;script&gt;/)
+assert.doesNotMatch(inline.innerHTML,/hidden-tail|<script>/)
+await sessionAction('commands')
+for (const key of ['resumeCmd','dispatchResumeCmd','dispatchForkCmd']) {
+  assert.ok(inline.innerHTML.includes('data-session="'+key+'"'))
+  await sessionAction(key)
+  assert.equal(clipboard,conversation[key])
+}
+await sessionAction('rename')
+assert.doesNotMatch(inline.innerHTML,/private|alice@/)
+drawerNode('input').value='  新标题 '
+await sessionAction('save')
+assert.deepEqual(requests.at(-2),[sessionPath+'/name','PUT',{name:'新标题'}])
+await sessionAction('archive')
+assert.deepEqual(requests.at(-2),[sessionPath+'/archive','POST',{}])
+await drawerNode('[data-session="archived"]').onclick()
+assert.match(requests.at(-1)[0],/archived=1/)
+assert.match(list.innerHTML,/恢复/)
+await sessionAction('unarchive')
+assert.deepEqual(requests.at(-2),[sessionPath+'/unarchive','POST',{}])
+const beforeDelete=requests.length
+let confirmation
+globalThis.confirm=message=>{confirmation=message;return false}
+await sessionAction('delete')
+assert.match(confirmation,/永久删除.*无法撤销/)
+assert.doesNotMatch(confirmation,/alice@|private|pix3/)
+assert.equal(requests.length,beforeDelete)
+globalThis.confirm=()=>true
+await sessionAction('delete')
+assert.deepEqual(requests.at(-2),[sessionPath,'DELETE',{}])
+modal.oncancel({preventDefault(){}})
+
+// Sign-in cases A, B and C, retry, skip, and a credential mismatch during naming.
+const loginName=singles.get('[name=accountName]')
+modal.querySelector=k=>singles.get(k)||originalQuery(k)
+modal.querySelectorAll=k=>k==='.tabs button'?loginTabs:[]
+const nameField=auth.querySelector('[name=accountName]')
+nameField.focus=()=>{nameField.focused=true}
+const saveName=auth.querySelector('[data-action="save-name"]')
+const skipName=auth.querySelector('[data-action="skip-name"]')
+const loginTarget={...physical[0],slot:'alias',accountName:'',accountRef:'fedcba9876543210'}
+const nameCalls=[],overviewCalls=[]
+let failName=false
+globalThis.fetch=async (url,options)=>{
+  if (options.method==='PUT') {
+    nameCalls.push([url,JSON.parse(options.body)])
+    if (failName) return {ok:false,status:409,json:async()=>({error:'账号已变化'})}
+  }
+  return {ok:true,json:async()=>url.endsWith('/start')?{sessionId:'test',authUrl:'https://example.invalid'}:{status:'completed'}}
+}
+async function completeLogin(name,existing='',mismatch=false) {
+  nameField.focused=false
+  saveName.disabled=false
+  loginTarget.accountName=existing
+  login('pix3',async refresh=>{overviewCalls.push(refresh);return {slots:[loginTarget]}},loginTarget)
+  assert.match(modal.innerHTML,/账号显示名<input name="accountName" maxlength="248".*留空时：已有名字的账号保留原名，新账号登录完成后会提示命名/s)
+  assert.doesNotMatch(modal.innerHTML,/pix3|alias/)
+  loginName.value=name
+  if (mismatch) {singleText.value='different@example.invalid|pw';singleText.oninput()}
+  await flush()
+  await timers.findLast(t=>t.delay===800).fn()
+}
+await completeLogin('  选定名字  ','原名')
+assert.deepEqual(nameCalls.pop(),['/api/slots/pix3/account-name',{accountName:'选定名字',accountRef:loginTarget.accountRef}])
+assert.deepEqual(overviewCalls,[true,undefined])
+assert.equal(modal.open,false)
+await completeLogin('  ')
+assert.ok(modal.open && nameField.focused)
+assert.match(auth.innerHTML,/登录成功，请给这个账号起个名字.*保存.*跳过/s)
+nameField.value='新名称'
+await saveName.onclick()
+assert.equal(nameCalls.pop()[1].accountName,'新名称')
+assert.equal(modal.open,false)
+await completeLogin('')
+skipName.onclick()
+assert.equal(modal.open,false)
+await completeLogin('','原名')
+assert.equal(nameCalls.length,0)
+assert.equal(modal.open,false)
+assert.equal(messages.at(-1),'登录成功')
+failName=true
+await completeLogin('重试名称')
+assert.ok(modal.open)
+assert.match(auth.querySelector('#name-error').textContent,/保存失败.*账号已变化/)
+assert.equal(saveName.textContent,'重试保存')
+failName=false
+nameField.value='重试名称'
+await saveName.onclick()
+assert.deepEqual(nameCalls.at(-1),nameCalls.at(-2))
+assert.equal(modal.open,false)
+await completeLogin('','',true)
+assert.match(auth.innerHTML,/登录账号与卡密邮箱不一致.*登录成功，请给这个账号起个名字/s)
+skipName.onclick()
+assert.ok(modal.open)
+assert.match(auth.innerHTML,/登录账号与卡密邮箱不一致/)
+modal.oncancel({preventDefault(){}})

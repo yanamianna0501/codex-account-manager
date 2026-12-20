@@ -17,12 +17,11 @@ func validAccountName(name string) bool {
 		strings.IndexFunc(name, unicode.IsControl) == -1
 }
 
-// First observation seeds the name once. Only an explicit edit may replace it.
-// Keep this store independent from dates so an older manager can still update ages.
+// Account names are written only by an explicit user edit. Reading the store
+// never creates it, so first-seen accounts remain unnamed until the user saves
+// a display name. Keep this store independent from dates so older managers can
+// still update ages.
 func (s *Service) updateAccountNames(values map[string]string, overwrite bool) (map[string]string, error) {
-	if len(values) == 0 {
-		return nil, nil
-	}
 	dir := s.P.ManagerConfig()
 	if err := paths.Private(dir); err != nil {
 		return nil, err
@@ -50,6 +49,13 @@ func (s *Service) updateAccountNames(values map[string]string, overwrite bool) (
 	}
 	dirty := false
 	for key, name := range values {
+		if name == "" {
+			if _, ok := names[key]; ok {
+				delete(names, key)
+				dirty = true
+			}
+			continue
+		}
 		if old := names[key]; old == "" || overwrite && old != name {
 			names[key] = name
 			dirty = true
@@ -68,21 +74,14 @@ func (s *Service) updateAccountNames(values map[string]string, overwrite bool) (
 }
 
 func (s *Service) attachAccountNames(slots []M, jobs []*job) error {
-	defaults := map[string]string{}
 	for i, j := range jobs {
 		key := j.age.key
 		if key == "" || j.data["loggedIn"] != true {
 			continue
 		}
-		// A copy may already exist in acc1. Prefer the source over the
-		// default home, regardless of the current scheduling order.
-		slot := wire.Str(slots[i]["canonical"])
 		slots[i]["accountRef"] = key[:16]
-		if defaults[key] == "" || defaults[key] == "acc1" {
-			defaults[key] = slot
-		}
 	}
-	names, err := s.updateAccountNames(defaults, false)
+	names, err := s.updateAccountNames(nil, false)
 	if err != nil {
 		return err
 	}
@@ -100,13 +99,17 @@ func (s *Service) SetAccountName(slot, ref, name string) (M, error) {
 		return nil, wire.Conflict("请刷新后确认账号标识")
 	}
 	name = strings.TrimSpace(name)
-	if !validAccountName(name) {
+	if name != "" && !validAccountName(name) {
 		return nil, wire.Bad("账号显示名须为 1 至 248 个字符，不能包含控制字符")
 	}
 	return s.editAccount(slot, ref, func(j *job) (M, error) {
 		if _, err := s.updateAccountNames(map[string]string{j.age.key: name}, true); err != nil {
 			return nil, err
 		}
-		return M{"accountName": name}, nil
+		result := M{"accountName": name}
+		if err := s.updateSlotIndexName(slot, j.age.key, name); err != nil {
+			result["warning"] = "账号显示名已保存，但跨工具索引更新失败"
+		}
+		return result, nil
 	})
 }

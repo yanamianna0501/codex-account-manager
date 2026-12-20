@@ -1,7 +1,8 @@
+import { mountTrend, trendBody } from './quota_chart.js'
 import { importFields, mountImport } from './batch_import.js'
 import { parseSingleCredential, wipe } from './import_helper.js'
 import { totp } from './totp.js'
-import { $, ageDetail, ageLabel, api, btn, copy, createSlot, displayAccountName, displayEmail, displayHome, displayWorkspace, esc, expectedAccount, icon, localDate, localToday, maskEmail, privacy, slotLabel, toast, writeRouting } from './ui.js'
+import { $, accountLabels, ageDetail, ageLabel, api, btn, copy, createSlot, displayAccountName, displayEmail, displayHome, displayWorkspace, esc, expectedAccount, icon, localDate, localToday, maskEmail, privacy, slotLabel, toast, writeRouting } from './ui.js'
 
 const modal = $('#modal')
 let teardown, generation = 0
@@ -39,11 +40,12 @@ async function withLock(form,operation) {
   }
 }
 
-function open(title, body, submit, label, drawer=false, secondary='',settled) {
+export function open(title, body, submit, label, drawer=false, secondary='',settled) {
   close()
   modal.className = drawer?'drawer':''
   modal.innerHTML = `<form><div class="dialog-head"><h2 id="modal-title">${esc(title)}</h2>
     ${btn('close','close','','关闭','ghost')}</div><div class="body">${body}</div>
+    <div class="dialog-toasts" role="status"></div>
     <p id="form-error" role="alert"></p><div class="dialog-foot">${btn('close',null,'取消')}
     ${secondary?btn('secondary',null,secondary):''}
     ${label?`<button class="primary" type="submit">${esc(label)}</button>`:''}</div></form>`
@@ -90,7 +92,8 @@ function field(name, label, value='', options) {
   return `<label class="field">${label}${control(name,value,options)}</label>`
 }
 function slotError(name,state,current) {
-  if (name.length>240) return '槽位名称不能超过 240 个字符'
+  if (!name) return current ? '名称不能为空' : ''
+  if (name.length>248) return '槽位名称不能超过 248 个字符'
   if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(name)) return '须以字母或数字开头，仅可包含字母、数字、点、短横线和下划线'
   if (['acc1','auto','default'].includes(name)) return '该名称已保留'
   if (name===current) return '新名称须与当前名称不同'
@@ -101,7 +104,7 @@ function slotDefaults() {
   return `
     ${field('model','模型','gpt-6.3-astra')}${models}${field('effort','推理强度','max',efforts)}
     ${field('service_tier','服务层级','',['','priority','flex'])}
-    <label class="toggle"><input type="checkbox" name="linkShared" checked>共享主账号的 AGENTS.md 和 rules</label>`
+    <label class="toggle"><input type="checkbox" name="linkShared" checked>共享默认槽位的 AGENTS.md 和 rules</label>`
 }
 export function batchImport(state,reload) {
   open('批量导入登录',importFields(slotDefaults()))
@@ -110,17 +113,21 @@ export function batchImport(state,reload) {
 }
 export function newSlot(state,reload) {
   open('新建槽位',`
-    <label class="field">槽位名称<input name="slot" placeholder="例如 acc4 或 work" required maxlength="240" autofocus></label>
-    <small id="preview">使用字母或数字开头，可包含点、短横线和下划线</small>
+    <small id="preview">将自动分配空闲目录</small>
+    <details><summary>高级：自定义目录名</summary>
+      <label class="field">目录名<input name="slot" placeholder="例如 work" maxlength="248" autocomplete="off"></label>
+      <small>使用字母或数字开头，可包含点、短横线和下划线</small>
+    </details>
     ${slotDefaults()}`,
     async (form,id)=>{
       const slot = form.get('slot')
-      const warning=await createSlot(slot,{model:form.get('model'),effort:form.get('effort'),
+      const created=await createSlot(slot,{model:form.get('model'),effort:form.get('effort'),
         service_tier:form.get('service_tier'),linkShared:form.has('linkShared')})
+      const actual=created.slot
       reload()
       if (generation===id) {
-        open('槽位已创建',`<p>已初始化 <b>${esc(slot)}</b>，现在可以登录 ChatGPT。</p>${warning?'<aside>'+esc(warning)+'</aside>':''}`,
-          ()=>login(slot,reload),'立即登录')
+        open('槽位已创建',`<p>初始化完成，现在可以登录 ChatGPT。</p>${created.warning?'<aside>'+esc(created.warning)+'</aside>':''}`,
+          ()=>login(actual,reload),'立即登录')
         modal.querySelector('.dialog-foot button').textContent = '稍后登录'
       }
     },'创建槽位')
@@ -130,7 +137,7 @@ export function newSlot(state,reload) {
     const name=input.value
     const invalid=slotError(name,state)
     input.setCustomValidity(invalid)
-    $('#preview').textContent = invalid ? input.validationMessage : '~/.codex-'+name
+    $('#preview').textContent = invalid ? input.validationMessage : name ? '使用自定义目录名' : '将自动分配空闲目录'
     $('#preview').className = invalid?'rose':'purple'
   }
 }
@@ -156,13 +163,13 @@ export function renameSlot(s,state,reload) {
   open('重命名'+slotLabel(s),`
     <div class="slot-info">${accountTitle(s)}<code>${esc(displayHome(s))}</code></div>
     <label class="field">新槽位名称<input name="newSlot" autocomplete="off" spellcheck="false"
-      aria-describedby="preview" placeholder="例如 work" required maxlength="240" autofocus></label>
+      aria-describedby="preview" placeholder="例如 work" required maxlength="248" autofocus></label>
     <small id="preview" aria-live="polite"></small>
     <p class="sub">此操作会重命名目录，账号显示名保持不变。优先级、禁用列表、首选、冷却时间和配置历史备份会自动迁移。</p>`,
     async (form,id)=>{
       const newSlot=form.get('newSlot')
       const result=await api('slots/'+s.slot+'/rename','POST',{newSlot})
-      changed(id,result,s.slot+' 已重命名为 '+newSlot,reload)
+      changed(id,result,'目录已重命名',reload)
     },'确认重命名')
   validateChange('newSlot',name=>{
     const error=slotError(name,state,s.slot)
@@ -171,9 +178,8 @@ export function renameSlot(s,state,reload) {
     return error
   })
 }
-function accountTitle(s,location='槽位 '+s.slot) {
-  const name=displayAccountName(s)
-  return `<strong>${esc(location)}</strong>`+(name && name!==s.slot?'<small>账号 '+esc(name)+'</small>':'')
+function accountTitle(s,index) {
+  return `<strong>${esc(slotLabel(s,index))}</strong>`
 }
 function accountInfo(s) {
   const account=[displayEmail(s) || s.account?.type,s.account?.planType || s.rateLimits?.planType]
@@ -188,19 +194,32 @@ export function accountNameDialog(s,reload) {
   open('编辑账号显示名',`
     <div class="slot-info">${accountTitle(s)}${accountInfo(s)}</div>
     <label class="field">账号显示名<input name="accountName" value="${name===s.accountName?esc(name):''}"
-      required maxlength="248" autocomplete="off" spellcheck="false" placeholder="输入新的显示名" autofocus></label>
+      maxlength="248" autocomplete="off" spellcheck="false" placeholder="留空恢复自动显示" autofocus></label>
     <p class="sub">显示名跟随账号，切到 App 或复制到其他槽位时保持不变。槽位名称和目录不变。</p>`,
-    async (form,id)=>{
-      const accountName=form.get('accountName').trim()
-      if (!accountName) throw new Error('请输入账号显示名')
+    async (form,id,clear)=>{
+      const accountName=clear?'':form.get('accountName').trim()
       const result=await api('slots/'+(s.canonical || s.slot)+'/account-name','PUT',{accountName,accountRef:s.accountRef})
-      changed(id,result,'账号显示名已保存',reload)
+      changed(id,result,accountName?'账号显示名已保存':'已恢复自动账号显示名',reload)
+    },'保存',false,s.accountName?'恢复默认/清空':'')
+}
+export function accountMetaDialog(s,reload) {
+  const meta=s.accountMeta || {}, tags=(meta.tags || []).join(', ')
+  open('编辑账号标签与备注',`
+    <div class="slot-info">${accountTitle(s)}${accountInfo(s)}</div>
+    <label class="field">标签（逗号或换行分隔）<textarea name="tags" rows="3" maxlength="600" autocomplete="off" spellcheck="false">${esc(tags)}</textarea></label>
+    <label class="field">备注<textarea name="note" rows="7" maxlength="1000" autocomplete="off" spellcheck="false" placeholder="可留空清除">${esc(meta.note || '')}</textarea></label>
+    <p class="sub">标签和备注跟随账号身份保存。隐私模式只影响显示，不改变保存内容。</p>`,
+    async (form,id)=>{
+      const tags=form.get('tags').split(/[，,\n]/).map(v=>v.trim()).filter(Boolean)
+      const note=form.get('note')
+      const result=await api('slots/'+(s.canonical || s.slot)+'/account-meta','PUT',{accountRef:s.accountRef,tags,note})
+      changed(id,result,'账号标签与备注已保存',reload)
     },'保存')
 }
 export function accountAgeDialog(s,reload) {
   const age=s.accountAge
   open('设置账号存活日期',`
-    <div class="slot-info">${accountTitle(s,'槽位 '+s.slot+' · '+ageLabel(age))}${accountInfo(s)}
+    <div class="slot-info">${accountTitle(s)}<small>${esc(ageLabel(age))}</small>${accountInfo(s)}
       <span>当前起始日期　${esc(ageDetail(age))}</span></div>
     <label class="field">起始日期<input type="date" name="startDate" value="${esc(age.startDate)}"
       min="2020-01-01" max="${localToday()}" required></label>
@@ -224,18 +243,18 @@ export function activateDefault(s,state,reload) {
     s.account?.email && s.account.email.toLowerCase()===primary.account?.email?.toLowerCase()
   const oldName=displayAccountName(primary)
   const swapNote=primary.loggedIn===false ? '切换后来源槽位将变为未登录。' :
-    '原 App 账号'+(oldName?'「'+oldName+'」':'')+'移到槽位 '+s.slot+'。'
+    '原 App 账号'+(oldName?'「'+oldName+'」':'')+'将与所选账号互换位置。'
   open('切换 Codex App 账号 · '+slotLabel(s),`
     <div class="transfer">
       <div class="slot-info">${accountTitle(s)}${accountInfo(s)}</div>
       ${icon('next')}
-      <div class="slot-info">${accountTitle(primary,'App · 槽位 acc1 · ~/.codex')}${accountInfo(primary)}</div>
+      <div class="slot-info"><small>App · 默认 · ~/.codex</small>${accountTitle(primary,state.slots.indexOf(primary))}${accountInfo(primary)}</div>
     </div>
-    ${same?'<aside>当前主目录 acc1 与该槽位已登录同一账号</aside>':''}
+    ${same?'<aside>默认账号与所选账号已登录同一账号</aside>':''}
     ${sourceKeyring?'<aside>来源槽位使用系统钥匙串（keyring），请改为 file 并重新登录后再切换。</aside>':''}
-    ${targetKeyring?'<aside>acc1 使用系统钥匙串（keyring），不能互换。仅当 acc1 已有本地凭据时可复制。</aside>':''}
+    ${targetKeyring?'<aside>默认账号使用系统钥匙串（keyring），不能互换。仅当默认目录已有本地凭据时可复制。</aside>':''}
     <label class="choice"><input type="radio" name="mode" value="swap"${canSwap?' checked':' disabled'}>
-      <span>与 acc1 互换登录态${canSwap?'（推荐）':''}<small>${esc(swapNote)}显示名跟随账号。</small></span></label>
+      <span>与默认账号互换登录态${canSwap?'（推荐）':''}<small>${esc(swapNote)}显示名跟随账号。</small></span></label>
     <label class="choice"><input type="radio" name="mode" value="copy"${!canCopy?' disabled':canSwap?'':' checked'}>
       <span>仅复制到 ~/.codex<small>来源槽位保留账号，与 App 共用显示名和额度。原 App 登录凭据会自动备份到本机。</small></span></label>
     <label class="toggle"><input type="checkbox" name="restartDaemon">切换后重启本地 Codex app-server 守护进程</label>
@@ -248,7 +267,7 @@ export function activateDefault(s,state,reload) {
         expectedTargetAccountRef:primary.accountRef || undefined
       })
       if (generation===id) close()
-      toast('已将 '+(displayAccountName(s) || s.slot+' 的账号')+' 切到 App'+(result.daemonRestarted?'，守护进程已重启':''))
+      toast('已将 '+slotLabel(s)+' 切到 App'+(result.daemonRestarted?'，守护进程已重启':''))
       if (result.daemonNote) toast(result.daemonNote,true)
       await reload(true)
     },'确认切换')
@@ -257,24 +276,23 @@ export function activateDefault(s,state,reload) {
 }
 export function deleteSlot(s,reload) {
   open('删除'+slotLabel(s),`
-    <div class="slot-info">${accountTitle(s)}${accountInfo(s)}
-      <code title="${esc(displayHome(s))}">~/.codex-${esc(s.slot)}</code></div>
-    <div class="delete-warning">将永久删除该目录及其中的配置、会话和本地登录状态，无法撤销。主账号 acc1 不受影响。若登出失败或仍有受保护的凭据文件，删除将中止。</div>
+    <div class="slot-info">${accountTitle(s)}${accountInfo(s)}</div>
+    <div class="delete-warning">将永久删除该目录及其中的配置、会话和本地登录状态，无法撤销。默认账号不受影响。若登出失败或仍有受保护的凭据文件，删除将中止。</div>
     <label class="toggle"><input type="checkbox" name="autoLogout"${s.loggedIn!==false?' checked':''}>删除前自动通过 Codex 登出该槽位</label>
     <label class="toggle"><input type="checkbox" name="deleteBackups">同时删除该槽位的配置历史备份</label>
-    <label class="field"><span>输入 <b class="mono">${esc(s.slot)}</b> 确认删除</span>
+    <label class="field"><span>输入 删除 确认永久删除</span>
       <input name="confirmSlot" autocomplete="off" spellcheck="false" required autofocus></label>`,
     async (form,id)=>{
       const confirmSlot=form.get('confirmSlot')
-      if (confirmSlot!==s.slot) throw new Error('请准确输入槽位名称')
+      if (confirmSlot!=='删除') throw new Error('请输入 删除')
       const result=await api('slots/'+s.slot,'DELETE',{
-        confirmSlot,...expectedAccount(s),autoLogout:form.has('autoLogout'),deleteBackups:form.has('deleteBackups')
+        confirmSlot:s.slot,...expectedAccount(s),autoLogout:form.has('autoLogout'),deleteBackups:form.has('deleteBackups')
       })
-      changed(id,result,'已删除槽位 '+s.slot,reload)
+      changed(id,result,'已删除 '+slotLabel(s),reload)
     },'确认删除')
   modal.className='delete-dialog'
   modal.querySelector('[type=submit]').className='danger'
-  validateChange('confirmSlot',value=>value===s.slot?'':'请准确输入槽位名称')
+  validateChange('confirmSlot',value=>value==='删除'?'':'请输入 删除')
 }
 function tabs(labels) {
   return '<div class="tabs">'+labels.map((name,i)=>btn('tab'+i,null,name,name,i?'ghost':'selected')).join('')+'</div>'
@@ -283,15 +301,18 @@ function selectTab(n) {
   modal.querySelectorAll('.tabs button').forEach((button,i)=>button.className=i===n?'selected':'ghost')
 }
 export function login(slot,reload,currentSlot) {
-  const replacement=currentSlot?.loggedIn ? `<aside>槽位 <b>${esc(slot)}</b> 当前已登录 ${esc(displayEmail(currentSlot)||currentSlot.account?.email||'账号未知')}。完成登录会替换当前登录会话。</aside>` : ''
-  const id = open('登录 '+slotLabel(currentSlot || {slot}), replacement+tabs(['浏览器授权','设备码'])+`<div id="login-credentials">
+  const replacement=currentSlot?.loggedIn ? `<aside><b>${esc(slotLabel(currentSlot))}</b> 当前已登录 ${esc(displayEmail(currentSlot)||'账号未知')}。完成登录会替换当前登录会话。</aside>` : ''
+  const id = open('登录 '+(currentSlot?slotLabel(currentSlot):'新账号'), `<div id="login-setup">${replacement}
+    <label class="field">账号显示名<input name="accountName" maxlength="248" autocomplete="off">
+      <small>留空时：已有名字的账号保留原名，新账号登录完成后会提示命名</small></label>
+    ${tabs(['浏览器授权','设备码'])}<div id="login-credentials">
     <div class="single-import-row">
       <label class="field">粘贴卡密（自动提取并计算验证码）
         <textarea id="single-import-text" class="${privacy?'obscured':''}" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"
           placeholder="邮箱----密码----Base32 密钥&#10;邮箱|密码|otpauth://totp/…"></textarea></label>
       <label class="field">分隔符<select id="single-delimiter"><option value="auto">自动识别</option><option value="----">----</option><option value="-">单个 -</option><option value=":">:</option><option value="|">|</option><option value="tab">Tab</option><option value=",">逗号</option></select></label>
     </div>
-    <div id="single-credentials" aria-live="polite"></div></div><div id="auth"></div>`)
+    <div id="single-credentials" aria-live="polite"></div></div></div><div id="auth"></div>`)
   modal.className='login-dialog'
   let task=0, active, timer, credential, credentialTimer, credentialStopped=false
   const cancel=async sid=>{
@@ -363,6 +384,76 @@ export function login(slot,reload,currentSlot) {
   modal.querySelector('#single-import-text').oninput=parseInput
   modal.querySelector('#single-delimiter').onchange=parseInput
   teardown=()=>{task++; wipeCredential(); cancel(active).catch(e=>toast(e.message,true))}
+  async function completeLogin(panel,session,current) {
+    const name=modal.querySelector('[name=accountName]').value.trim()
+    const expected=credential?.account?.trim()
+    wipeCredential()
+    modal.querySelector('#login-setup').replaceChildren()
+    panel.textContent='登录完成，正在核对账号…'
+    const overview=await reload(true)
+    if (!current()) return
+    const findTarget=data=>data?.slots?.find(s=>s.slot===slot || s.canonical===slot)
+    let target=findTarget(overview)
+    const actual=target?.account?.email?.trim()
+    const looksEmail=/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(expected||'')
+    let alert=''
+    if (looksEmail && actual && expected.toLowerCase()!==actual.toLowerCase()) {
+      alert=`<aside role="alert"><b>登录账号与卡密邮箱不一致</b><br>卡密 ${esc(privacy?maskEmail(expected):expected)} · 当前 ${esc(privacy?maskEmail(actual):actual)}</aside>`
+    } else if (looksEmail && !actual) {
+      alert='<aside role="alert"><b>登录完成，但无法确认当前邮箱</b>，请核对账号后关闭。</aside>'
+    } else if (expected && !looksEmail) {
+      alert='<aside role="alert"><b>登录完成，请核对当前邮箱</b><br>卡密账号不是邮箱格式，无法自动比对。当前：'+esc(privacy?maskEmail(actual):actual||'未知')+'</aside>'
+    }
+    const notices=(session.warning?'<aside>'+esc(session.warning)+'</aside>':'')+alert
+    const finish=()=>{
+      if (!current()) return
+      if (alert) {
+        panel.innerHTML=notices+btn('close',null,'关闭','关闭','primary')
+      } else {
+        close()
+        toast(session.warning || '登录成功',!!session.warning)
+      }
+    }
+    if (!name && !(target?.loggedIn && target.accountRef && !target.accountName)) return finish()
+    panel.innerHTML=notices+`<label class="field">登录成功，请给这个账号起个名字
+      <input name="accountName" maxlength="248" autocomplete="off" value="${esc(name)}"></label>
+      <p id="name-error" class="rose" role="alert"></p>
+      ${btn('save-name',null,'保存','保存','primary')} ${btn('skip-name',null,'跳过')}`
+    const field=panel.querySelector('[name=accountName]')
+    const save=panel.querySelector('[data-action="save-name"]')
+    const skip=panel.querySelector('[data-action="skip-name"]')
+    skip.onclick=finish
+    const saveName=async accountName=>{
+      if (!current() || save.disabled) return
+      const error=panel.querySelector('#name-error')
+      if (!accountName) {
+        error.textContent='请填写账号显示名，或选择跳过'
+        field.focus()
+        return
+      }
+      save.disabled=skip.disabled=field.disabled=true
+      error.textContent=''
+      try {
+        if (!target?.accountRef) target=findTarget(await reload(true))
+        if (!current()) return
+        if (!target?.loggedIn || !target.accountRef) throw new Error('无法确认登录账号，请重试')
+        const result=await api('slots/'+(target.canonical || target.slot)+'/account-name','PUT',{accountName,accountRef:target.accountRef})
+        await reload()
+        finish()
+        if (result.warning) toast(result.warning,true)
+      } catch (e) {
+        if (!current()) return
+        error.textContent='账号显示名保存失败，'+e.message
+        save.textContent='重试保存'
+        save.disabled=skip.disabled=field.disabled=false
+        field.focus()
+      }
+    }
+    save.onclick=()=>saveName(field.value.trim())
+    field.onkeydown=e=>{if (e.key==='Enter' && !e.isComposing) { e.preventDefault(); save.onclick() }}
+    if (name) await saveName(name)
+    else field.focus()
+  }
   async function begin(index) {
     const token=++task
     const current=()=>id===generation && token===task
@@ -379,13 +470,16 @@ export function login(slot,reload,currentSlot) {
       const data=await api('slots/'+slot+'/login/start','POST',{mode})
       if (!current()) return await cancel(data.sessionId)
       active=data.sessionId
-      const url=new URL(data.authUrl || data.verificationUrl)
+      const url=new URL(index ? data.verificationUrl || data.authUrl : data.authUrl || data.verificationUrl)
       if (url.protocol!=='https:') throw new Error('授权链接无效')
       panel.innerHTML=`<p>${index?'复制一次性设备码，在验证页面输入。':'在浏览器中完成授权，登录结果会自动同步。'}</p>
         ${index?btn('code','copy',data.userCode,'复制设备码','code'):''}
-        <a class="button primary" href="${esc(url.href)}" target="_blank" rel="noopener noreferrer">${icon('link')}${index?'打开验证页面':'打开浏览器授权'}</a>
+        <div class="auth-actions"><a class="button primary" href="${esc(url.href)}" target="_blank" rel="noopener noreferrer">${icon('link')}${index?'打开验证页面':'打开浏览器授权'}</a>
+        ${btn('copy-auth-url','copy',index?'复制验证链接':'复制授权链接')}</div>
         <p class="sub dot purple" role="status">等待授权 · 10 分钟内有效</p>`
-      if (index) panel.querySelector('button').onclick=()=>copy(data.userCode).catch(e=>toast(e.message,true))
+      const copyAuth=value=>copy(value).catch(()=>toast('复制失败，请检查剪贴板权限',true))
+      panel.querySelector('[data-action="copy-auth-url"]').onclick=()=>copyAuth(url.href)
+      if (index) panel.querySelector('[data-action="code"]').onclick=()=>copyAuth(data.userCode)
       async function poll() {
         if (!current()) return
         try {
@@ -395,25 +489,7 @@ export function login(slot,reload,currentSlot) {
           else {
             active=null
             if (session.status==='completed') {
-              const overview=await reload(true)
-              if (!current()) return
-              const expected=credential?.account?.trim()
-              const actual=overview?.slots?.find(s=>s.slot===slot || s.canonical===slot)?.account?.email?.trim()
-              const looksEmail=/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(expected||'')
-              if (looksEmail && actual && expected.toLowerCase()!==actual.toLowerCase()) {
-                panel.innerHTML=`<aside role="alert"><b>登录账号与卡密邮箱不一致</b><br>卡密 ${esc(privacy?maskEmail(expected):expected)} · 当前 ${esc(privacy?maskEmail(actual):actual)}</aside>${btn('close',null,'关闭','关闭','primary')}`
-                panel.querySelector('[data-action="close"]').onclick=close
-              } else if (looksEmail && !actual) {
-                panel.innerHTML='<aside role="alert"><b>登录完成，但无法确认当前邮箱</b>，请核对账号后关闭。</aside>'+btn('close',null,'关闭','关闭','primary')
-                panel.querySelector('[data-action="close"]').onclick=close
-              } else if (expected && !looksEmail) {
-                panel.innerHTML='<aside role="alert"><b>登录完成，请核对当前邮箱</b><br>卡密账号不是邮箱格式，无法自动比对。当前：'+esc(privacy?maskEmail(actual):actual||'未知')+'</aside>'+btn('close',null,'关闭','关闭','primary')
-                panel.querySelector('[data-action="close"]').onclick=close
-              } else {
-                close(); toast(session.warning || '登录成功',!!session.warning)
-                return
-              }
-              if (session.warning) panel.insertAdjacentHTML('afterbegin','<aside>'+esc(session.warning)+'</aside>')
+              await completeLogin(panel,session,current)
             } else panel.textContent=session.error || '登录已结束'
           }
         } catch(e) { if (current()) panel.textContent=e.message }
@@ -426,11 +502,62 @@ export function login(slot,reload,currentSlot) {
   begin(0)
 }
 
-export function balanceStatus(status) {
+export function trendDialog(s) {
+  const slot=s.canonical || s.slot
+  open('额度趋势 · '+slotLabel(s),trendBody)
+  modal.className='trend-dialog'
+  return mountTrend(modal,slot)
+}
+
+export async function alertsDialog(reload) {
+  const before=generation
+  const cfg=await api('alerts')
+  if (generation!==before || modal.open) return
+  const fields=[
+    ['fiveHourWarn','5 小时预警 (%)',100],['fiveHourCrit','5 小时严重 (%)',100],
+    ['weeklyWarn','每周预警 (%)',100],['weeklyCrit','每周严重 (%)',100],
+    ['etaWarnMinutes','预计耗尽提醒 (分钟)',10080],['backgroundPollSec','后台轮询 (秒)',1800]
+  ]
+  const toggle=(key,label)=>`<label class="toggle"><input type="checkbox" name="${esc(key)}"${cfg[key]?' checked':''}>${esc(label)}</label>`
+  const body=`${cfg.warning?`<aside>${esc(cfg.warning)}</aside>`:''}
+    ${toggle('enabled','启用额度告警')}
+    <p>按剩余额度触发，严重阈值不能高于预警阈值。</p>
+    <div class="alert-fields">${fields.map(([key,label,max])=>`<label class="field">${esc(label)}
+      <input type="number" required min="0" max="${max}" step="1" name="${esc(key)}" value="${esc(cfg[key])}"></label>`).join('')}</div>
+    <small>预计耗尽提醒可设为 0 关闭。后台轮询可设为 300–1800 秒，0 为关闭。</small>
+    ${toggle('browserNotify','浏览器通知')}
+    <small>页面打开时，同一账号同级别告警每 30 分钟最多通知一次。</small>`
+  const id=open('额度告警',body,async data=>{
+    const settings={enabled:data.has('enabled'),browserNotify:data.has('browserNotify')}
+    for (const [key] of fields) settings[key]=Number(data.get(key))
+    if (settings.browserNotify && window.Notification?.permission!=='granted') throw new Error('请先允许浏览器通知或关闭通知选项')
+    await api('alerts','PUT',settings)
+    close()
+    toast('额度告警设置已保存')
+    await reload()
+  },cfg.warning?'':'保存设置')
+  if (cfg.warning) {
+    modal.querySelectorAll('input').forEach(field=>field.disabled=true)
+    return
+  }
+  const notify=modal.querySelector('[name="browserNotify"]')
+  notify.onchange=async()=>{
+    if (!notify.checked) return
+    try {
+      const N=window.Notification
+      if (!N || (N.permission!=='granted' && await N.requestPermission()!=='granted')) throw new Error()
+    } catch {
+      notify.checked=false
+      if (generation===id) toast('无法启用通知，请检查浏览器权限',true)
+    }
+  }
+}
+
+export function balanceStatus(status,slots) {
   const box=$('#balance-status')
   if (!box || !status) return
   box.innerHTML=`<div class="line"><b>上次均衡</b><small>${status.lastRunAt?localDate(status.lastRunAt):'尚未运行'}</small></div>
-    <code>${esc(status.lastOrder?.join(' → ') || '暂无排序记录')}</code>
+    <code>${esc(status.lastOrder?.map(accountLabels(slots)).join(' → ') || '暂无排序记录')}</code>
     ${status.lastError?`<span class="rose">${esc(status.lastError)}</span>`:`<span>${esc(status.lastReason)}</span>`}`
 }
 export function autoBalanceDialog(state,reload) {
@@ -450,7 +577,7 @@ export function autoBalanceDialog(state,reload) {
     ${btn('balance-run','refresh','立即均衡一次','立即均衡一次','soft',!!state.overrides.CODEX_PRIORITY)}`,
     form=>save(form,form.has('enabled') && !state.overrides.CODEX_PRIORITY),'保存设置')
   modal.className='balance-dialog'
-  balanceStatus(settings)
+  balanceStatus(settings,state.slots)
   const run=modal.querySelector('[data-action="balance-run"]')
   const form=run.form
   let version=state.routingVersion
@@ -475,7 +602,7 @@ export function autoBalanceDialog(state,reload) {
     return withLock(form,async ()=>{
       if (dirty(data)) return save(data,true)
       const result=await writeRouting(version,reload,'auto-balance/run')
-      if (generation===id) balanceStatus(result)
+      if (generation===id) balanceStatus(result,state.slots)
       const latest=await reload()
       if (latest) version=latest.routingVersion
     })
@@ -491,7 +618,7 @@ function batchPanel(items,targets,preview) {
     const s=targets.get(item.slot)
     const diffs=(item.diffs || []).map(d=>`<div><code>${esc(d.key)}</code>　
       <code>${value(d.before)}</code> → <code>${d.action==='delete'?'删除':value(d.after)}</code></div>`).join('')
-    return `<section class="${primarySlot(s)?'app-target':''}"><b>${esc(slotLabel(s))}${primarySlot(s)?' · App 主槽位':''}</b>
+    return `<section class="${primarySlot(s)?'app-target':''}"><b>${esc(slotLabel(s))}${primarySlot(s)?' · App 默认槽位':''}</b>
       <span class="${item.ok?'green':'rose'}">${labels[item.status]} (${esc(item.status)})</span>${diffs}
       ${item.warning?'<span class="amber">'+esc(item.warning)+'</span>':''}
       ${item.error?'<span class="rose">'+esc(item.error)+'</span>':''}</section>`
@@ -500,12 +627,12 @@ function batchPanel(items,targets,preview) {
 
 export function batchConfig(state,reload) {
   let reviewed, version=0, loading=false
-  const targets=new Map(state.slots.map(s=>[s.slot,s]))
-  const choices=state.slots.map(s=>{
+  const targets=new Map(state.slots.map((s,i)=>[s.slot,{...s,rank:i+1}]))
+  const choices=[...targets.values()].map(s=>{
     const q=s.config.quick
     const tag=[q.model || '默认模型',q.model_reasoning_effort || '默认',q.service_tier].filter(Boolean).join(' · ')
     return `<label class="choice ${primarySlot(s)?'app-target':''}"><input type="checkbox" name="slots" value="${esc(s.slot)}"${s.disabled?'':' checked'}>
-      <span><b>${esc(slotLabel(s))}</b> ${primarySlot(s)?'<span class="badge purple">App 主槽位</span>':''}
+      <span><b>${esc(slotLabel(s))}</b> ${primarySlot(s)?'<span class="badge purple">App 默认槽位</span>':''}
       <span class="badge ${s.disabled?'neutral':'green'}">${s.disabled?'已禁用':'已启用'}</span>
       <small>${esc(s.config.error?'配置异常':tag)}</small></span></label>`
   }).join('')

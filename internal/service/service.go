@@ -22,15 +22,17 @@ import (
 )
 
 type job struct {
-	id       string
-	expires  time.Time
-	done     chan struct{}
-	history  *ProbeHistory
-	data     M
-	age      ageObservation
-	verified string
-	auth     os.FileInfo
-	authErr  error
+	id            string
+	expires       time.Time
+	done          chan struct{}
+	history       *ProbeHistory
+	data          M
+	age           ageObservation
+	verified      string
+	auth          os.FileInfo
+	authErr       error
+	historyFailed bool
+	sample        quotaSample
 }
 
 type Service struct {
@@ -55,6 +57,9 @@ type Service struct {
 	worker       sync.Once
 	bg           sync.WaitGroup
 	intervalUnit time.Duration
+	pollStop     chan struct{}
+	pollSeconds  int
+	pollRevision uint64
 }
 
 func New(p paths.Paths) *Service {
@@ -83,6 +88,7 @@ func New(p paths.Paths) *Service {
 		return rpc.Probe(ctx, home, p.Bin, rpc.Timeout, min)
 	}
 	s.balance = loadBalance(p)
+	s.configurePoll(s.Alerts()["backgroundPollSec"].(int))
 	if s.balance["enabled"] == true {
 		s.startWorker()
 	}
@@ -91,6 +97,9 @@ func New(p paths.Paths) *Service {
 
 func (s *Service) Close() {
 	s.cancel()
+	// Synchronize with worker creation before waiting.
+	s.runMu.Lock()
+	s.runMu.Unlock()
 	s.bg.Wait()
 	s.Logins.Shutdown()
 	s.mu.Lock()
@@ -157,6 +166,13 @@ func (s *Service) schedule(item M, refresh, automatic bool, min float64) *job {
 			j.verified = accountDigest(raw)
 		}
 		j.data = h.Observe(raw)
+		if liveQuota(j.data) && raw["stale"] != true && accountDigestRE.MatchString(j.verified) {
+			j.sample = sampleQuota(j.data, time.Now().Unix())
+			if j.sample.FiveUsed != nil || j.sample.WeekUsed != nil {
+				_, err := s.history(j.verified, j.sample)
+				j.historyFailed = err != nil
+			}
+		}
 		j.age = h.observeAge(raw, j.data, home)
 	}()
 	return j
@@ -182,6 +198,7 @@ func (s *Service) plan(refresh bool, only string, automatic bool) (M, []*job, er
 		warning = "无法读取账号切换记录，已暂停使用离线快照。"
 	}
 	result["switchWarning"] = warning
+	result["pollRevision"] = s.pollRevision
 	slots := result["slots"].([]M)
 	if only != "" {
 		if _, e := s.P.Require(only); e != nil {
@@ -253,7 +270,7 @@ func (s *Service) Overview(refresh bool, only string, automatic bool) (M, error)
 			observations = append(observations, jobs[i].age)
 		}
 		for k, v := range jobs[i].data {
-			if _, ok := item[k]; !ok && k != "accountAge" && k != "accountName" && k != "accountRef" {
+			if _, ok := item[k]; !ok && k != "accountAge" && k != "accountName" && k != "accountRef" && k != "accountMeta" && k != "quotaAlerts" {
 				item[k] = v
 			}
 		}
@@ -265,7 +282,13 @@ func (s *Service) Overview(refresh bool, only string, automatic bool) (M, error)
 		result["ageWarning"] = "无法读取或保存账号存活日期，请检查配置目录和 account_ages.json。"
 	}
 	if err := s.attachAccountNames(slots, jobs); err != nil {
-		result["nameWarning"] = "无法读取或保存账号显示名，暂时显示槽位名。请检查配置目录和 account_names.json。"
+		result["nameWarning"] = "无法读取或保存账号显示名，暂时使用自动显示名。请检查配置目录和 account_names.json。"
+	}
+	if err := s.attachAccountMeta(slots, jobs); err != nil {
+		result["metaWarning"] = "无法读取账号备注，已保留原文件。请检查配置目录和 account_meta.json。"
+	}
+	if err := s.updateSlotAccountIndex(slots, jobs, only); err != nil {
+		result["indexWarning"] = "无法更新跨工具账号索引，概览仍可正常使用。"
 	}
 	now := time.Now()
 	for i, j := range jobs {
@@ -276,6 +299,7 @@ func (s *Service) Overview(refresh bool, only string, automatic bool) (M, error)
 		}
 	}
 	dispatch.Availability(result)
+	s.attachAlerts(result, slots, jobs, now.Unix())
 	<-s.versionDone
 	result["version"] = s.version
 	if only != "" {
@@ -327,5 +351,14 @@ func (s *Service) RoutingState() (M, error) {
 		slots[i] = view
 	}
 	data["autoBalance"] = maps.Clone(s.balance)
+	data["pollRevision"] = s.pollRevision
 	return data, nil
+}
+
+func (s *Service) SwitchJournal(limit int) (M, error) {
+	items, err := s.records.Journal(limit)
+	if err != nil {
+		return nil, err
+	}
+	return M{"entries": items}, nil
 }

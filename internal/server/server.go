@@ -11,6 +11,7 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path"
 	"regexp"
@@ -20,6 +21,7 @@ import (
 
 	"github.com/yanamianna0501/codex-account-manager/internal/dispatch"
 	"github.com/yanamianna0501/codex-account-manager/internal/paths"
+	"github.com/yanamianna0501/codex-account-manager/internal/rpc"
 	"github.com/yanamianna0501/codex-account-manager/internal/service"
 	"github.com/yanamianna0501/codex-account-manager/internal/wire"
 )
@@ -165,7 +167,22 @@ func (h Handler) route(w http.ResponseWriter, r *http.Request) (M, int, error) {
 			return nil, 0, e
 		}
 	}
+	if url == "/api/sessions" || strings.HasPrefix(url, "/api/slots/") && strings.Contains(url, "/sessions/") {
+		result, err := h.sessions(method, url, r.URL.RawQuery, body)
+		return result, 200, err
+	}
 	refresh := r.URL.Query()["refresh"]
+	if method == "GET" && strings.HasSuffix(url, "/quota-history") {
+		if len(r.URL.Query()["range"]) > 1 {
+			return nil, 0, wire.Bad("只能选择一个时间范围")
+		}
+		body["range"] = r.URL.Query().Get("range")
+	}
+	if method == "GET" && url == "/api/maintenance/switch-journal" {
+		if limit, err := strconv.Atoi(r.URL.Query().Get("limit")); err == nil {
+			body["limit"] = limit
+		}
+	}
 	result, e := h.api(method, url, body, len(refresh) == 1 && refresh[0] == "1")
 	if e == nil && url == "/api/config/batch-quick" && len(result["failed"].([]M)) == len(result["items"].([]M)) {
 		return result, 400, nil
@@ -206,8 +223,42 @@ func (h Handler) api(method, url string, b M, refresh bool) (M, error) {
 		return svc.RoutingState()
 	case "GET /api/overview":
 		return svc.Overview(refresh, "", false)
+	case "GET /api/alerts":
+		return svc.Alerts(), nil
+	case "PUT /api/alerts":
+		return svc.UpdateAlerts(b)
+	case "GET /api/maintenance/dispatch-logs":
+		return st.DispatchLogsReport(), nil
 	case "GET /api/auto-balance":
 		return svc.Balance(), nil
+	case "GET /api/maintenance/auto-balance-history":
+		return svc.BalanceHistory(), nil
+	case "GET /api/maintenance/orphans":
+		return svc.Orphans()
+	case "POST /api/maintenance/orphans/delete":
+		refs := []string{}
+		raw, ok := b["accountRefs"].([]any)
+		if !ok {
+			return nil, wire.Bad("accountRefs 应为数组")
+		}
+		for _, item := range raw {
+			if _, ok := item.(string); !ok {
+				return nil, wire.Bad("accountRefs 参数类型无效")
+			}
+			refs = append(refs, wire.Str(item))
+		}
+		return svc.DeleteOrphanRecords(refs)
+	case "GET /api/maintenance/switch-journal":
+		limit, _ := b["limit"].(int)
+		return svc.SwitchJournal(limit)
+	case "GET /api/maintenance/leases":
+		return st.LeaseReport()
+	case "POST /api/maintenance/leases/cleanup":
+		dry, e := flag(b, "dryRun", true)
+		if e != nil {
+			return nil, e
+		}
+		return st.CleanupExpiredLeases(dry)
 	case "PUT /api/auto-balance":
 		now, e := flag(b, "runNow", false)
 		if e != nil {
@@ -262,7 +313,7 @@ func (h Handler) api(method, url string, b M, refresh bool) (M, error) {
 		return nil, e
 	}
 	var refs service.AccountRefs
-	if method == "DELETE" && !slash || action == "account-age" || action == "account-name" || action == "activate-default" || action == "logout" {
+	if method == "DELETE" && !slash || action == "account-age" || action == "account-name" || action == "account-meta" || action == "activate-default" || action == "logout" {
 		keys := []string{"accountRef", "expectedAccountRef"}
 		if action != "activate-default" && action != "account-name" {
 			keys = append(keys, "expectedTargetAccountRef")
@@ -280,7 +331,7 @@ func (h Handler) api(method, url string, b M, refresh bool) (M, error) {
 		if v, ok := b["expectedTargetAccountRef"]; ok && action == "activate-default" {
 			refs.Target = wire.Str(v)
 			if refs.Target == "" {
-				return nil, wire.Conflict("主账号标识无效，请刷新后重试")
+				return nil, wire.Conflict("默认槽位标识无效，请刷新后重试")
 			}
 		}
 	}
@@ -302,6 +353,28 @@ func (h Handler) api(method, url string, b M, refresh bool) (M, error) {
 			return nil, wire.Bad("请提交账号显示名 accountName 和对应的 accountRef")
 		}
 		return svc.SetAccountName(slot, refs.Source, name)
+	case "PUT account-meta":
+		tags := []string{}
+		if raw, ok := b["tags"].([]string); ok {
+			tags = append(tags, raw...)
+		} else if raw, ok := b["tags"].([]any); ok {
+			for _, item := range raw {
+				if _, ok := item.(string); !ok {
+					return nil, wire.Bad("tags 参数类型无效")
+				}
+				tags = append(tags, wire.Str(item))
+			}
+		} else if b["tags"] != nil {
+			return nil, wire.Bad("tags 参数类型无效")
+		}
+		note, ok := b["note"].(string)
+		if !ok {
+			return nil, wire.Bad("note 参数类型无效")
+		}
+		if refs.Source == "" || len(b) != 2 {
+			return nil, wire.Bad("请提交 accountRef、tags 和 note")
+		}
+		return svc.SetAccountMeta(slot, refs.Source, tags, note)
 	case "PUT account-age":
 		date, ok := b["startDate"].(string)
 		if !ok || len(b) != 1 {
@@ -332,10 +405,71 @@ func (h Handler) api(method, url string, b M, refresh bool) (M, error) {
 		return st.SetDisabled(slot, action == "disable", version)
 	case "POST cooldown/clear":
 		return nil, st.Clear(slot, version)
+	case "GET quota-history":
+		return svc.QuotaHistory(slot, wire.Str(b["range"]))
 	case "GET config":
 		return svc.ConfigOp(slot, "get", b)
 	case "PUT config/quick", "PUT config/raw", "POST config/restore":
 		return svc.ConfigOp(slot, strings.TrimPrefix(action, "config/"), b)
+	}
+	return nil, os.ErrNotExist
+}
+
+func (h Handler) sessions(method, path, rawQuery string, body M) (M, error) {
+	q, err := url.ParseQuery(rawQuery)
+	if err != nil {
+		return nil, wire.Bad("查询参数无效")
+	}
+	for k, v := range q {
+		if len(v) != 1 {
+			return nil, wire.Bad("查询参数不能重复")
+		}
+		if (k == "archived" || k == "includeTurns") && v[0] != "0" && v[0] != "1" {
+			return nil, wire.Bad("开关参数应为 0 或 1")
+		}
+	}
+	svc := h.Service
+	if path == "/api/sessions" {
+		if method != "GET" {
+			return nil, os.ErrNotExist
+		}
+		limit := 30
+		if q.Has("limit") {
+			limit, err = strconv.Atoi(q.Get("limit"))
+			if err != nil || limit < 1 || limit > 100 {
+				return nil, wire.Bad("每页对话数须为 1 至 100")
+			}
+		}
+		return svc.Sessions(q.Get("slot"), q.Get("archived"), q.Get("q"), q.Get("cursor"), limit)
+	}
+	slot, rest, _ := strings.Cut(strings.TrimPrefix(path, "/api/slots/"), "/")
+	if err := paths.Validate(slot); err != nil {
+		return nil, err
+	}
+	target, ok := strings.CutPrefix(rest, "sessions/")
+	if !ok {
+		return nil, os.ErrNotExist
+	}
+	id, action, slash := strings.Cut(target, "/")
+	id, err = rpc.ThreadID(id)
+	if err != nil {
+		return nil, err
+	}
+	switch {
+	case method == "GET" && !slash:
+		return svc.SessionDetail(slot, id, q.Get("includeTurns") == "1")
+	case method == "DELETE" && !slash:
+		return svc.DeleteSession(slot, id)
+	case method == "PUT" && action == "name":
+		name, ok := body["name"].(string)
+		if !ok || len(body) != 1 {
+			return nil, wire.Bad("请提交对话名称 name")
+		}
+		return svc.RenameSession(slot, id, name)
+	case method == "POST" && action == "archive":
+		return svc.ArchiveSession(slot, id)
+	case method == "POST" && action == "unarchive":
+		return svc.UnarchiveSession(slot, id)
 	}
 	return nil, os.ErrNotExist
 }

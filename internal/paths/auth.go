@@ -46,7 +46,7 @@ func (p Paths) AuthHome(slot string) (string, error) {
 		return "", e
 	}
 	if slot != "acc1" && p.Protected(slot) {
-		return "", wire.Deny("请使用真实槽位目录，主账号请使用 acc1")
+		return "", wire.Deny("请使用真实槽位目录，默认槽位请使用 acc1")
 	}
 	return path, CheckCLI(path)
 }
@@ -158,7 +158,7 @@ type Record func(stage, backup string) error
 
 func (p Paths) Switch(slot, primaryID, sourceID, mode string, record Record) error {
 	if primaryID == sourceID || slot == "acc1" {
-		return wire.Deny("主账号 acc1 受保护")
+		return wire.Deny("默认槽位 acc1 受保护")
 	}
 	dst, e := pinned(p.Slot("acc1"), primaryID)
 	if e != nil {

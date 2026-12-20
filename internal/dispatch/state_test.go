@@ -178,6 +178,19 @@ supports_websockets = false
 `)
 }
 
+func TestInitAutoNumbersPastSlotsAliasesAndDisabled(t *testing.T) {
+	s := setup(t)
+	Link(t, s.P.Slot("acc1"), s.P.Slot("acc4"))
+	Must(t, os.Mkdir(s.P.Slot("acc5"), 0700))
+	Write(t, s.Disabled, "acc5\n")
+	created, e := s.Init("", "demo", "max", false, false)
+	Must(t, e)
+	Equal(t, created["slot"], "acc6")
+	created, e = s.Init("  ", "demo", "max", false, false)
+	Must(t, e)
+	Equal(t, created["slot"], "acc7")
+}
+
 func TestStateLockAndLinks(t *testing.T) {
 	s := setup(t)
 	l, e := s.Lock()

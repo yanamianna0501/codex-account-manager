@@ -26,6 +26,7 @@ func defaults() M {
 		"lastChanged":      false,
 		"lastReason":       nil,
 		"lastError":        nil,
+		"history":          []M{},
 	}
 }
 
@@ -84,6 +85,21 @@ func settings(input M, saved bool) (M, error) {
 					list = append(list, n)
 				}
 				v = list
+			case "history":
+				items, ok := v.([]any)
+				valid = ok && len(items) <= 50
+				list := []M{}
+				if ok {
+					for _, item := range items {
+						m := wire.Obj(item)
+						if m == nil {
+							valid = false
+							break
+						}
+						list = append(list, m)
+					}
+				}
+				v = list
 			}
 		}
 		if !valid {
@@ -122,6 +138,20 @@ func (s *Service) Balance() M {
 	defer s.mu.Unlock()
 	result := maps.Clone(s.balance)
 	result["lastOrder"] = slices.Clone(s.balance["lastOrder"].([]string))
+	// Keep the compact status response backward compatible. The maintenance
+	// endpoint exposes the complete ring through BalanceHistory.
+	result["history"] = []M{}
+	return result
+}
+
+func (s *Service) BalanceHistory() M {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	result := maps.Clone(s.balance)
+	result["lastOrder"] = slices.Clone(s.balance["lastOrder"].([]string))
+	if history, ok := s.balance["history"].([]M); ok {
+		result["history"] = slices.Clone(history)
+	}
 	return result
 }
 
@@ -265,5 +295,19 @@ func (s *Service) run(automatic bool, expected string) (M, error) {
 			status["lastError"] = msg
 		}
 	}
-	return s.saveBalance(status, "")
+	result, saveErr := s.saveBalance(status, "")
+	if saveErr == nil {
+		s.mu.Lock()
+		entry := M{"at": status["lastRunAt"], "mode": s.balance["mode"], "changed": status["lastChanged"], "order": status["lastOrder"], "reason": status["lastReason"], "error": status["lastError"]}
+		history, _ := s.balance["history"].([]M)
+		history = append([]M{entry}, history...)
+		if len(history) > 50 {
+			history = history[:50]
+		}
+		s.balance["history"] = history
+		s.mu.Unlock()
+		// Persist the ring while keeping all legacy last* fields intact.
+		_, _ = s.saveBalance(M{"history": history}, "")
+	}
+	return result, saveErr
 }

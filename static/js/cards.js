@@ -1,4 +1,4 @@
-import { $, ageDetail, ageLabel, btn, displayAccountName, displayEmail, displayHome, displayWorkspace, esc, icon, localDate, localTime,
+import { $, accountDisplayName, accountLabels, ageDetail, ageLabel, btn, displayAccountName, displayEmail, displayWorkspace, esc, icon, localDate, localTime,
   maskText, privacy, tick } from './ui.js'
 
 const remaining = window => Number.isFinite(window?.usedPercent) ? 100-window.usedPercent : null
@@ -89,27 +89,28 @@ export function canReset(state) {
   return !!state && (!!state.preferred || state.slots.some(s=>s.cooldown?.until>Date.now()/1000))
 }
 function metrics({slots,order,overrides,preferred,effectivePreferred,preferredUnavailableReason,
-  version,switchWarning,ageWarning,nameWarning,activeLeaseTotal,unknownLeaseTotal,autoBalance}) {
+  version,switchWarning,ageWarning,nameWarning,metaWarning,indexWarning,quotaHistoryWarning,alerts,activeLeaseTotal,unknownLeaseTotal,autoBalance}) {
   $('#version').textContent = version
+  const account=accountLabels(slots)
   const unavailable=preferred && !effectivePreferred
   const reason=statuses[preferredUnavailableReason]?.[0] || '状态未知'
   $('#routing').className='badge '+(unavailable?'amber':'purple')
-  $('#routing').innerHTML=preferred ? icon('pin')+' 首选 '+esc(preferred)+(unavailable?' · 暂不可用：'+reason:'') : icon('route')+' 自动路由'
+  $('#routing').innerHTML=preferred ? icon('pin')+' 首选 '+esc(account(preferred))+(unavailable?' · 暂不可用：'+reason:'') : icon('route')+' 自动路由'
   const byName=new Map(slots.map(s=>[s.slot,s]))
   function chip(name) {
     const s=byName.get(name)
-    if (!s) return '<b>'+esc(name)+'</b>'
+    if (!s) return '<b>'+esc(account(name))+'</b>'
     const [status,tone]=health(s)
     const effective=name===effectivePreferred, waiting=pinned(s,preferred) && !effective
     const label=waiting?'首选暂不可用：'+reason:effective?'当前生效的首选':status
-    return `<b class="${effective?'effective':waiting?'waiting':tone==='green'?'':tone}" title="${label}">${effective || waiting?icon('pin'):''}${esc(name)}${tone==='green'?'':' · '+status}</b>`
+    return `<b class="${effective?'effective':waiting?'waiting':tone==='green'?'':tone}" title="${label}">${effective || waiting?icon('pin'):''}${esc(account(name))}${tone==='green'?'':' · '+status}</b>`
   }
   const disabled=slots.filter(s=>s.disabled)
   const unknown=unknownLeaseTotal ?? slots.reduce((n,s)=>n+(s.unknownLeaseCount || 0),0)
-  const env = Object.keys(overrides).length ? '环境变量生效　' + Object.entries(overrides).map(([k,v])=>k+'='+v).join('　') +
+  const env = Object.keys(overrides).length ? '环境变量生效　' + Object.keys(overrides).join('　') +
     '　环境优先级覆盖文件设置，环境禁用项需在启动环境中解除。' : ''
   const notices = [unknown && '租约未知 '+unknown+' 项，相关槽位的登录、登出、改名、删除和切换将被阻止，请核对进程和租约文件。',
-    switchWarning,ageWarning,nameWarning,env,autoBalance?.enabled && !overrides.CODEX_PRIORITY && '自动均衡已开启，下次均衡可能改变手动拖动后的顺序。'].filter(Boolean)
+    switchWarning,ageWarning,nameWarning,metaWarning,indexWarning,quotaHistoryWarning,alerts?.warning,env,autoBalance?.enabled && !overrides.CODEX_PRIORITY && '自动均衡已开启，下次均衡可能改变手动拖动后的顺序。'].filter(Boolean)
   $('#notice').hidden = !notices.length
   $('#notice').textContent = notices.join('　')
   const ready = slots.filter(s=>health(s)[0]==='就绪').length
@@ -147,6 +148,27 @@ function credits(pool) {
     pool?.rateLimitReachedType, pool?.spendControlReached && '已达消费上限',
     pool?.individualLimit && '个人剩余 '+pool.individualLimit.remainingPercent+'%']
 }
+function alertBadge(s) {
+  const a=s.quotaAlerts
+  if (!a || s.stale || s.loggedIn!==true || availability(s)==='cooling') return ''
+  const risk=[['5 小时',a.fiveHourEta],['每周',a.weeklyEta]]
+    .filter(([,eta])=>eta?.willExhaustBeforeReset && Number.isFinite(eta.etaSec))
+    .sort(([,x],[,y])=>x.etaSec-y.etaSec)
+  const level={crit:'严重',warn:'预警'}[a.level]
+  if (!level && !risk.length) return ''
+  const eta=risk.map(([name,v])=>name+'额度约 '+Math.ceil(v.etaSec/60)+' 分钟后耗尽')
+  const title=[...(a.reasons||[]),...eta].join(' · ')
+  return `<span class="badge quota-alert ${a.level==='crit'?'rose':'amber'}" title="${esc(privacy?maskText(title):title)}">${esc([level,eta[0]].filter(Boolean).join(' · '))}</span>`
+}
+
+function cooldownPanel(cd) {
+  if (!(cd?.until>Date.now()/1000)) return ''
+  const hint=[cd.reason || cd.category,cd.scope].filter(Boolean).join(' · ')
+  return `<aside>冷却剩余 <time data-until="${esc(cd.until)}"></time>
+    ${hint?`<small>${esc(privacy?maskText(hint):hint)}</small>`:''}
+    ${cd.category?'':btn('cooldown/clear',null,'清除冷却','清除冷却','ghost')}</aside>`
+}
+
 function quota(s) {
   const pool = s.rateLimits
   const extra = Object.entries(s.rateLimitsByLimitId || {}).filter(([key])=> key!==(pool?.limitId || 'codex'))
@@ -164,6 +186,7 @@ function quota(s) {
       ${error?`<span>${esc(privacy?maskText(error):error)}</span>`:''}</div>`:''}
     <div class="line source"><span class="dot ${live?'green':cached || s.stale?'amber':'neutral'}">${live?'实时 RPC':cached?'离线快照':s.stale?'上次实时额度':'实时查询不可用'}</span>
     ${cached && Number.isFinite(stamp) ? '<small>快照 '+localDate(stamp)+'</small>' : ''}
+    ${btn('trend','pulse','趋势','查看额度趋势','ghost')}
     <small>${error?'尝试于':'刷新于'} ${localTime(s.lastAttemptAt ?? s.refreshedAt)}</small></div></div>`
 }
 function tokens(n) {
@@ -209,23 +232,25 @@ function ageBadge({accountAge:age,loggedIn}) {
   if (!age || loggedIn===false) return ''
   return btn('account-age','clock',ageLabel(age),ageDetail(age)+' · 点击校准起始日期','badge account-age',age.canEdit===false)
 }
-function duplicateBadge(s) {
+function duplicateBadge(s,account) {
   if (!s.duplicatePeers?.length) return ''
   if (!s.disabled && s.duplicateEnabledPeers?.length) {
-    return `<span class="badge amber" title="多个启用槽位登录了同一 ChatGPT 账号，共享同一份 5h/周额度；建议禁用冗余槽位或切换为其他账号">与 ${esc(s.duplicateEnabledPeers.join('、'))} 同账号</span>`
+    return `<span class="badge amber" title="多个启用槽位登录了同一 ChatGPT 账号，共享同一份 5h/周额度；建议禁用冗余槽位或切换为其他账号">与 ${esc(s.duplicateEnabledPeers.map(account).join('、'))} 同账号</span>`
   }
   if (s.disabled && s.duplicateEnabledPeers?.length) {
-    return `<span class="badge neutral">与 ${esc(s.duplicatePeers.join('、'))} 同账号（本槽位已禁用）</span>`
+    return `<span class="badge neutral">与 ${esc(s.duplicatePeers.map(account).join('、'))} 同账号（本槽位已禁用）</span>`
   }
-  return `<span class="badge neutral">与已禁用的 ${esc(s.duplicatePeers.join('、'))} 同账号</span>`
+  return `<span class="badge neutral">与已禁用的 ${esc(s.duplicatePeers.map(account).join('、'))} 同账号</span>`
 }
 function accountLine(s,plan) {
   const name=displayAccountName(s)
-  const text=name?'账号 <bdi>'+esc(name)+'</bdi>':'设置显示名'
-  const title=name?'编辑账号显示名 · '+name:text
+  const title=name?'改账号名 · '+name:'为账号设置显示名'
   const label=s.accountRef && s.loggedIn ? `<button type="button" class="account-name ghost" data-action="account-name"
-    title="${esc(title)}" aria-label="${esc(title)}">${text}${icon('rename')}</button>` : name?text:''
-  return label || plan?`<div class="line account-line">${label}${plan?'<span class="badge purple plan">'+esc(plan)+'</span>':''}</div>`:''
+    title="${esc(title)}" aria-label="${esc(title)}">改账号名${icon('rename')}</button>` : ''
+  const meta=s.accountMeta || {}, tags=(meta.tags || []).map(tag=>`<span class="tag-chip">${esc(privacy?maskText(tag):tag)}</span>`).join('')
+  const indicator=meta.note?'<span class="badge" title="有备注">备注</span>':''
+  const edit=s.accountRef && s.loggedIn ? btn('account-meta','tune','编辑标签与备注','编辑账号标签与备注','ghost') : ''
+  return label || plan || tags || indicator || edit ? `<div class="line account-line">${label}${tags}${indicator}${edit}${plan?'<span class="badge purple plan">'+esc(plan)+'</span>':''}</div>`:''
 }
 function leasePanel(s) {
   const count=s.activeLeaseCount || 0
@@ -235,15 +260,15 @@ function leasePanel(s) {
   const rows=(s.activeLeases || s.leases || []).map(l=>{
     const start=l.startedAtUnix?localDate(l.startedAtUnix):l.startedAt
     const info=['PID '+l.pid,l.uid!=null?'UID '+l.uid:'',l.mode,l.format].filter(Boolean).join(' · ')
-    return '<div>'+[info,start,l.cwd && (privacy?'工作目录已隐藏':l.cwd),privacy?'':l.command,l.file]
+    return '<div>'+[info,start,l.cwd && (privacy?'工作目录已隐藏':l.cwd),l.format==='v2'?l.file:'']
       .filter(Boolean).map(esc).join('<br>')+'</div>'
   }).join('')
   return `<details class="lease"><summary class="${unknown?'rose':'purple'}">${label}${unknown?' · 未知 '+unknown:''}</summary>
     <div class="surface pop">${unknown?'<b class="rose">租约未知，请核对进程后再操作。</b>':''}${rows}</div></details>`
 }
-function card(s,index,state) {
+function card(s,index,state,account) {
   if (!s.config) return `<article class="surface card" data-slot="${esc(s.slot)}"><div class="card-head">
-    <h3>槽位 ${esc(s.slot)}</h3>新发现的槽位，请刷新获取账号信息。${btn('refresh','refresh','刷新')}</div></article>`
+    <span class="rank">#${index+1}</span><h3>${esc(accountDisplayName(s))}</h3>新发现的槽位，请刷新获取账号信息。${btn('refresh','refresh','刷新')}</div></article>`
   const [status,tone] = health(s)
   const q = s.config.quick
   const plan = s.account?.planType || s.rateLimits?.planType
@@ -255,29 +280,32 @@ function card(s,index,state) {
   const locked = primary || alias
   const lockTitle = primary ? '默认目录 ~/.codex 受保护，禁止重命名或删除' : '目录别名受保护，请使用真实槽位'
   const fixed = !!state.overrides.CODEX_PRIORITY || pin
-  const home = displayHome(s), workspace = displayWorkspace(s)
+  const workspace = displayWorkspace(s)
   const email = displayEmail(s) || s.account?.type || (s.loggedIn?'已登录':s.loggedIn===false?'尚未登录':'无法确认登录状态')
+  const accountName=accountDisplayName(s)
   return `<article class="surface card ${s.disabled?'disabled':''}" data-slot="${esc(s.slot)}" draggable="${!fixed}">
     <div class="card-head">
       <div class="line"><span class="rank" title="拖动调整优先级">${icon('grip')}#${index+1}</span>
-        <h3>槽位 ${esc(s.slot)}</h3>
+        <h3><bdi>${esc(accountName)}</bdi></h3>
         <span class="badge dot health ${tone}">${status}</span>
       </div>
       ${accountLine(s,plan)}
       <div class="flags">
-        ${primary?`<span class="slot-name purple" title="App 默认主目录 ~/.codex，禁止重命名或删除">${icon('lock')}App · ~/.codex</span>`:''}
+        ${primary?`<span class="slot-name purple" title="默认槽位 ~/.codex 受保护，禁止重命名或删除">${icon('lock')}默认 · ~/.codex</span>`:''}
         ${ageBadge(s)}
+        ${alertBadge(s)}
         ${alias?`<span>${icon('lock')}目录别名</span>`:''}
         ${pin?`<span class="${waiting?'amber':'purple'}">${icon('pin')}首选${waiting?' · 暂不可用':' · 生效中'}</span>`:''}
-        ${duplicateBadge(s)}
+        ${duplicateBadge(s,account)}
         ${status!=='额度耗尽' && exhausted(s.rateLimits)?'<span class="badge rose">额度耗尽</span>':''}
         ${q.service_tier==='priority'?`<span class="amber">${icon('bolt')}Priority</span>`:''}
         ${locked?'':btn('activate-default','swap','切到 App',s.loggedIn===false?'请先登录该槽位':'切到 App','soft',s.loggedIn===false)}
       </div>
       <div class="identity">${icon('user')}<div>${esc(email)}${workspace?'<small>'+esc(workspace)+'</small>':''}</div></div>
-      <div class="path" title="${esc(home)}">${icon('terminal')}<code>${esc(home)}</code>${btn('copy','copy','',privacy?'复制 CODEX_HOME 命令':'复制 '+s.command,'ghost')}</div>
+      <div class="path">${icon('terminal')}<code>CODEX_HOME</code>${btn('copy','copy','','复制 CODEX_HOME 命令','ghost')}
+        ${btn('sessions','layers','对话','查看此账号的对话','ghost')}</div>
     </div>
-    ${s.cooldown?.until>Date.now()/1000?`<aside>冷却剩余 <time data-until="${s.cooldown.until}"></time>${btn('cooldown/clear',null,'清除冷却','清除冷却','ghost')}</aside>`:''}
+    ${cooldownPanel(s.cooldown)}
     ${quota(s)}
     ${usagePanel(s.usage)}
     <div class="meta">
@@ -291,21 +319,22 @@ function card(s,index,state) {
         ${btn('down','down','','下移','ghost',fixed||index===state.slots.length-1||pinned(state.slots[index+1],state.preferred))}</div>
         ${btn('pin','pin',pinLabel,s.disabled?'已禁用，请先启用':pin?'取消首选，保留冷却':pinLabel,pin?'soft':'ghost',s.disabled)}
         ${btn(s.disabled?'enable':'disable','power',s.disabled?'启用':'禁用',s.disabled?'启用':'禁用','ghost')}
-        ${btn('rename',locked?'lock':'rename','改槽位名',locked?lockTitle:'重命名槽位和目录','ghost',locked)}
+        ${btn('rename',locked?'lock':'rename','高级：改目录名',locked?lockTitle:'移动 ~/.codex-* 目录，会影响外部调度和 CODEX_HOME 引用','ghost',locked)}
       </div>
       <div class="buttons">${btn('config','tune','配置')}${btn('refresh','refresh','刷新')}
-      ${btn('login','login',s.loggedIn?'重新登录':'登录',alias?'请使用真实槽位，主账号请使用 acc1':(s.loggedIn?'重新登录将替换当前会话':'登录'),s.loggedIn?'':'soft',alias)}
-      ${s.loggedIn?btn('logout','logout','登出',alias?'请使用真实槽位，主账号请使用 acc1':'登出','ghost',alias):''}
+      ${btn('login','login',s.loggedIn?'重新登录':'登录',alias?'请使用原目录对应的账号':(s.loggedIn?'重新登录将替换当前会话':'登录'),s.loggedIn?'':'soft',alias)}
+      ${s.loggedIn?btn('logout','logout','登出',alias?'请使用原目录对应的账号':'登出','ghost',alias):''}
       ${btn('delete',locked?'lock':'trash','删除',locked?lockTitle:'删除','remove',locked)}</div>
     </div></article>`
 }
 let lastBanner
 function fleetTools({slots,duplicateGroups=[],autoBalance={}}) {
+  const account=accountLabels(slots)
   const conflicts = duplicateGroups.filter(g=>g.activeConflict)
   const banner = $('#dup-banner')
   banner.hidden = !conflicts.length
   const bannerHTML = conflicts.length ? `<span><b>同账号冲突：</b>${conflicts.map(g=>
-    esc(g.enabledSlots.join(' 与 '))+' 登录了同一账号，共享额度池').join('；')}</span>
+    esc(g.enabledSlots.map(account).join(' 与 '))+' 登录了同一账号，共享额度池').join('；')}</span>
     ${btn('disable-duplicates','power','禁用冗余槽位')}` : ''
   if (bannerHTML!==lastBanner) {
     banner.innerHTML=bannerHTML
@@ -369,14 +398,22 @@ export function render(state,live=false) {
   $('#quota-sort').title = reason || '按全部槽位的剩余额度重排优先级，仅就绪首选置顶'
   const query = $('#search').value.toLowerCase().trim()
   const filter = $('#filter').value
+  const tagFilter=$('#tag-filter')
+  const allTags=[...new Set(state.slots.flatMap(s=>s.accountMeta?.tags || []))].sort((a,b)=>a.localeCompare(b))
+  const selectedTag=tagFilter.value
+  tagFilter.innerHTML='<option value="">全部标签</option>'+allTags.map(tag=>`<option value="${esc(tag)}">${esc(privacy?maskText(tag):tag)}</option>`).join('')
+  if (!allTags.includes(selectedTag)) tagFilter.value=''
   const categories = {'额度耗尽':'额度受限','额度未知':'状态未知','离线快照':'状态未知','数据过期':'状态未知'}
   const shown = state.slots.filter(s=>{
     const [status]=health(s)
-    return (!filter || status===filter || categories[status]===filter) &&
-      [s.slot,displayAccountName(s),displayEmail(s),displayWorkspace(s)].join(' ').toLowerCase().includes(query)
+    const logged=s.loggedIn===false ? '尚未登录' : s.loggedIn===true ? '已登录' : ''
+    const tags=s.accountMeta?.tags || [], note=s.accountMeta?.note || ''
+    return (!filter || status===filter || categories[status]===filter) && (!selectedTag || tags.includes(selectedTag)) &&
+      [s.slot,s.canonical,...(s.aliases || []),displayAccountName(s),displayEmail(s),displayWorkspace(s),status,s.availability,logged,s.account?.planType,...tags,note].map(v=>privacy?maskText(v):v).join(' ').toLowerCase().includes(query)
   })
   $('#count').textContent = shown.length
-  const markup=new Map(shown.map(s=>[s.slot,card(s,state.slots.indexOf(s),state)]))
+  const account=accountLabels(state.slots)
+  const markup=new Map(shown.map(s=>[s.slot,card(s,state.slots.indexOf(s),state,account)]))
   updateCards(markup,`<div class="empty surface">${query || filter?'没有符合条件的槽位'+btn('clear-search',null,'清除搜索和筛选'): '还没有账号槽位'+btn('new','plus','新建槽位','新建槽位','primary')}</div>`,live)
   tick()
 }

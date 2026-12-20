@@ -43,6 +43,8 @@ type leaseStats struct {
 	active           []M
 	expired, unknown int
 	expiredLegacy    []string
+	expiredFiles     []string
+	unknownFiles     []string
 }
 
 func (v *leaseStats) counts() M {
@@ -178,11 +180,13 @@ func (s State) scanLeases(keys map[string]string) (map[string]*leaseStats, error
 			v.active = append(v.active, item)
 		case "expired":
 			v.expired++
+			v.expiredFiles = append(v.expiredFiles, filepath.Join(s.Leases, l.file))
 			if l.format != "v2" {
 				v.expiredLegacy = append(v.expiredLegacy, filepath.Join(s.Leases, l.file))
 			}
 		default:
 			v.unknown++
+			v.unknownFiles = append(v.unknownFiles, filepath.Join(s.Leases, l.file))
 		}
 	}
 	return stats, nil
@@ -214,4 +218,88 @@ func (s State) guardLeases(homes map[string]string) ([]string, error) {
 		expired = append(expired, v.expiredLegacy...)
 	}
 	return expired, nil
+}
+
+func (s State) leaseSnapshot() (map[string]*leaseStats, map[string]string, error) {
+	data, err := s.Snapshot(false)
+	if err != nil {
+		return nil, nil, err
+	}
+	keys := map[string]string{}
+	for _, raw := range data["slots"].([]M) {
+		keys[wire.Str(raw["canonical"])] = wire.Str(raw["identity"])
+	}
+	stats, err := s.scanLeases(keys)
+	return stats, keys, err
+}
+
+func (s State) LeaseReport() (M, error) {
+	l, err := s.Lock()
+	if err != nil {
+		return nil, err
+	}
+	defer l.Close()
+	stats, _, err := s.leaseSnapshot()
+	if err != nil {
+		return nil, err
+	}
+	active, unknown, expired := []M{}, []M{}, []M{}
+	for key, item := range stats {
+		for _, lease := range item.active {
+			lease["slot"] = key
+			active = append(active, lease)
+		}
+		for _, file := range item.expiredFiles {
+			expired = append(expired, M{"slot": key, "file": filepath.Base(file)})
+		}
+		for _, file := range item.unknownFiles {
+			unknown = append(unknown, M{"slot": key, "file": filepath.Base(file)})
+		}
+	}
+	return M{"active": active, "unknown": unknown, "expired": expired, "counts": M{"active": len(active), "unknown": len(unknown), "expired": len(expired)}}, nil
+}
+
+func (s State) CleanupExpiredLeases(dryRun bool) (M, error) {
+	l, err := s.Lock()
+	if err != nil {
+		return nil, err
+	}
+	defer l.Close()
+	stats, _, err := s.leaseSnapshot()
+	if err != nil {
+		return nil, err
+	}
+	files := []string{}
+	for _, item := range stats {
+		files = append(files, item.expiredFiles...)
+	}
+	removed, skipped := []string{}, []string{}
+	for _, path := range files {
+		name := filepath.Base(path)
+		info, e := os.Lstat(path)
+		if e != nil || !info.Mode().IsRegular() || paths.Link(path) || paths.CredentialName(name) {
+			skipped = append(skipped, name)
+			continue
+		}
+		f, e := paths.Open(path, os.O_RDWR)
+		if e != nil {
+			skipped = append(skipped, name)
+			continue
+		}
+		held, e := lock.LeaseHeld(f, 0)
+		if e != nil || held {
+			f.Close()
+			skipped = append(skipped, name)
+			continue
+		}
+		if !dryRun {
+			e = os.Remove(path)
+		}
+		f.Close()
+		if e != nil {
+			return nil, e
+		}
+		removed = append(removed, name)
+	}
+	return M{"dryRun": dryRun, "removed": removed, "wouldRemove": removed, "skipped": skipped, "count": len(removed)}, nil
 }

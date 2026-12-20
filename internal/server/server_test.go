@@ -577,7 +577,7 @@ func TestAccountNameHTTP(t *testing.T) {
 	Equal(t, slot["accountName"] != "acc1", true)
 	for _, bad := range []M{
 		{}, {"accountName": "missing ref"}, {"accountRef": ref, "accountName": true},
-		{"accountRef": ref, "accountName": " \t "}, {"accountRef": ref, "accountName": "x\ny"},
+		{"accountRef": ref, "accountName": "x\ny"},
 		{"accountRef": ref, "accountName": strings.Repeat("名", 249)},
 		{"accountRef": ref, "accountName": "x", "slot": "acc1"},
 	} {
@@ -598,9 +598,20 @@ func TestAccountNameHTTP(t *testing.T) {
 	Equal(t, c.post("slots/acc1/refresh", nil)["accountName"], body["accountName"])
 	names := Text(t, filepath.Join(c.p.ManagerConfig(), "account_names.json"))
 	Equal(t, strings.Contains(names, "example.invalid"), false)
+	c.call("PUT", path, M{"accountRef": "stale", "accountName": ""}, 409)
+	c.call("PUT", path, M{"accountRef": ref, "accountName": ""}, 200)
+	Equal(t, c.post("slots/acc1/refresh", nil)["accountName"], nil)
 	c.post("slots/acc2/logout", nil)
 	c.call("PUT", path, body, 409)
 	Equal(t, c.post("slots/acc2/refresh", nil)["accountName"], nil)
+}
+
+func TestAutoNumberedSlotHTTP(t *testing.T) {
+	c := setup(t)
+	first := c.post("slots", M{"model": "demo", "effort": "max"})
+	Equal(t, first["slot"], "acc4")
+	second := c.post("slots", M{"slot": "  ", "model": "demo", "effort": "max"})
+	Equal(t, second["slot"], "acc5")
 }
 
 func TestRoutingLeaseWithoutProbesAndVersionConflicts(t *testing.T) {
@@ -696,4 +707,64 @@ func TestNoOpBatchDoesNotCreateConfig(t *testing.T) {
 		}
 	}
 	Equal(t, paths.Exists(filepath.Join(c.p.Slot("acc2"), "config.toml")), false)
+}
+
+func TestQuotaAlertsAndDispatchRoutes(t *testing.T) {
+	c := setup(t)
+	Equal(t, c.get("alerts")["browserNotify"], false)
+	Equal(t, c.call("PUT", "alerts", M{"weeklyWarn": 31}, 200)["weeklyWarn"], 31.0)
+	Equal(t, c.get("alerts")["weeklyWarn"], 31.0)
+	c.call("PUT", "alerts", M{"weeklyCrit": 32}, 400)
+	c.call("PUT", "alerts", M{"etaWarnMinutes": 1.1}, 400)
+	c.call("POST", "alerts", nil, 404)
+	r := request("PUT", "/api/alerts", "{}")
+	r.Header.Del("Origin")
+	c.send(r, 403)
+	r = request("PUT", "/api/alerts", "{}")
+	r.ContentLength = server.MaxBody + 1
+	c.send(r, 400)
+	for _, path := range []string{"alerts", "slots/acc1/quota-history", "maintenance/dispatch-logs"} {
+		r = request("GET", "/api/"+path, "")
+		r.Header.Set("Origin", "https://other.invalid")
+		c.send(r, 403)
+	}
+	const history = "slots/acc1/quota-history"
+	Equal(t, c.get(history)["range"], "7d")
+	for _, key := range []string{"24h", "7d", "30d"} {
+		d := c.get(history + "?range=" + key)
+		Equal(t, d["range"], key)
+		Equal(t, d["slot"], "acc1")
+		Equal(t, d["samples"] != nil, true)
+		Equal(t, d["accountRef"], nil)
+		Equal(t, d["account"], nil)
+	}
+	c.call("GET", history+"?range=all", nil, 400)
+	c.call("GET", history+"?range=24h&range=7d", nil, 400)
+	c.call("POST", history, nil, 404)
+	Equal(t, c.get("maintenance/dispatch-logs"), M{"logs": []any{}, "cooldowns": []any{}, "warning": nil})
+	c.call("PUT", "maintenance/dispatch-logs", M{}, 404)
+}
+
+func TestSessionsAPI(t *testing.T) {
+	c := setup(t)
+	base := "slots/acc2/sessions/" + TestThreadID
+	page := c.get("sessions?slot=acc2&archived=1&q=hi&limit=1&cursor=prev")
+	Equal(t, page["nextCursor"], "more +/")
+	Equal(t, wire.Obj(page["items"].([]any)[0])["archived"], true)
+	Equal(t, len(c.get("sessions")["items"].([]any)), 3)
+	Equal(t, wire.Obj(c.get(base)["thread"])["turns"], nil)
+	Equal(t, len(wire.Obj(c.get(base + "?includeTurns=1")["thread"])["turns"].([]any)), 20)
+	for _, bad := range []string{"sessions?slot=..", "sessions?limit=0", "sessions?limit=101", "sessions?archived=true", "sessions?slot=acc1&slot=acc2", "sessions?cursor=bad", base + "?includeTurns=2", base + "x"} {
+		c.call("GET", bad, nil, 400)
+	}
+	c.call("PUT", base+"/name", M{"name": 4}, 400)
+	c.call("PUT", base+"/name", M{"name": " ok "}, 200)
+	c.post(base+"/archive", nil)
+	c.post(base+"/unarchive", nil)
+	c.call("DELETE", base, nil, 200)
+	r := request("DELETE", "/api/"+base, "")
+	r.Header.Del("Origin")
+	c.send(r, 403)
+	Write(t, filepath.Join(c.h.Service.State.Leases, "acc2.lease"), "")
+	c.call("DELETE", base, nil, 409)
 }

@@ -103,6 +103,24 @@ func (s Store) entries(n int) ([]M, error) {
 	return items[max(0, len(items)-n):], nil
 }
 
+// Journal returns the newest transaction records first for maintenance views.
+func (s Store) Journal(limit int) ([]M, error) {
+	if limit < 1 {
+		limit = 1
+	}
+	if limit > 20 {
+		limit = 20
+	}
+	items, err := s.entries(limit)
+	if err != nil {
+		return nil, err
+	}
+	for i, j := 0, len(items)-1; i < j; i, j = i+1, j-1 {
+		items[i], items[j] = items[j], items[i]
+	}
+	return items, nil
+}
+
 func (s Store) Snapshot() (map[string]float64, any, error) {
 	m, e := s.Metadata()
 	if e != nil {

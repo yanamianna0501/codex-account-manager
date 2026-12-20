@@ -73,7 +73,7 @@ func Env() (Paths, error) {
 var slotRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
 
 func Valid(s string) bool {
-	return s != "auto" && s != "default" && slotRE.MatchString(s) && (runtime.GOOS != "windows" || filepath.IsLocal(s) && !strings.HasSuffix(s, "."))
+	return s != "auto" && s != "default" && utf8.RuneCountInString(s) <= 248 && slotRE.MatchString(s) && (runtime.GOOS != "windows" || filepath.IsLocal(s) && !strings.HasSuffix(s, "."))
 }
 
 func Validate(s string) error {
@@ -161,10 +161,10 @@ func (p Paths) Guard(slot string) error {
 		return err
 	}
 	if Link(p.Slot(slot)) {
-		return wire.Deny("拒绝操作符号链接槽位，请使用原目录（主目录为 acc1）")
+		return wire.Deny("拒绝操作符号链接槽位，请使用原目录（默认槽位为 acc1）")
 	}
 	if p.Protected(slot) {
-		return wire.Deny("主账号 acc1 及其目录别名受保护，禁止重新初始化、重命名或删除")
+		return wire.Deny("默认槽位 acc1 及其目录别名受保护，禁止重新初始化、重命名或删除")
 	}
 	return nil
 }
@@ -179,7 +179,7 @@ func (p Paths) Require(slot string) (string, error) {
 		if errors.Is(e, os.ErrNotExist) {
 			return "", e
 		}
-		return "", wire.Deny("请使用真实且属于当前用户的槽位目录，主账号请使用 acc1")
+		return "", wire.Deny("请使用真实且属于当前用户的槽位目录，默认槽位请使用 acc1")
 	}
 	d.Close()
 	return path, nil
@@ -227,7 +227,7 @@ func Real(path, primary string) (string, error) {
 		return "", e
 	}
 	if DirectoryKey(id) == Key(primary) || contains(path, primary) {
-		return "", wire.Deny("主账号 acc1 及其目录别名受保护，禁止重命名或删除")
+		return "", wire.Deny("默认槽位 acc1 及其目录别名受保护，禁止重命名或删除")
 	}
 	return id, nil
 }

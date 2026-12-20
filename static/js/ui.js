@@ -68,9 +68,23 @@ export function maskText(str) {
 }
 export const displayHome = s => privacy ? maskPath(s.home,s.slot) : s.home
 export const displayAccountName = s => privacy ? maskText(s.accountName) : s.accountName
-export function slotLabel(s) {
-  const name=displayAccountName(s)
-  return '槽位 '+s.slot+(name && name!==s.slot?' · 账号 '+name:'')
+export function slotLabel(s,index) {
+  const rank=index==null?s.rank:index+1
+  return accountDisplayName(s)+(rank>0?' #'+rank:'')
+}
+// Index the full overview, so filtering cards never changes their ranks.
+export function accountLabels(slots=[],historical=false) {
+  const names=new Map()
+  slots.forEach((s,i)=>{
+    const label=historical?(displayAccountName(s) || '账号')+' #'+(i+1):slotLabel(s,i)
+    for (const key of [s.slot,s.canonical,...(s.aliases||[])]) if (key && !names.has(key)) names.set(key,label)
+  })
+  return key=>names.get(key) || (historical && key?key:'未知账号')
+}
+export function accountDisplayName(s) {
+  if (s.loggedIn!==true) return '空槽位'
+  if (s.accountName) return displayAccountName(s)
+  return displayEmail(s) || '未命名账号'
 }
 export const expectedAccount = s => s?.accountRef ? {expectedAccountRef:s.accountRef} : {}
 export const displayEmail = s => privacy ? maskEmail(s.account?.email) : s.account?.email
@@ -79,7 +93,8 @@ export function toast(message, error=false) {
   const el = document.createElement('div')
   el.className = error ? 'toast error' : 'toast'
   el.textContent = message
-  $('#toasts').append(el)
+  const outlet=$('#modal[open] .dialog-toasts') || $('#toasts')
+  outlet.append(el)
   setTimeout(()=>el.remove(), 3600)
 }
 export async function api(path, method='GET', data, keepalive=false) {
@@ -91,7 +106,7 @@ export async function api(path, method='GET', data, keepalive=false) {
   const res = await fetch('/api/' + path, options)
   const result = await res.json()
   if (!res.ok) {
-    const errors = result.failed?.map(item=>item.slot+'：'+item.error).join('；')
+    const errors = result.failed?.map(item=>item.error).join('；')
     let message=result.error || errors || '本地服务请求失败'
     if (res.status===409) {
       if (path.endsWith('/login/start')) message='暂时无法登录，请检查活跃或未知租约及进行中的登录。'+message
@@ -121,15 +136,16 @@ export async function writeRouting(version,reload,path,method='POST',data={}) {
   }
 }
 export async function createSlot(slot,{model,effort,service_tier,linkShared}) {
-  await api('slots','POST',{slot,model,effort,fast:service_tier==='priority',linkShared})
-  if (service_tier!=='flex') return
-  const path='slots/'+slot+'/config'
+  const created=await api('slots','POST',{slot,model,effort,fast:service_tier==='priority',linkShared})
+  const actual=created.slot || slot
+  if (service_tier!=='flex') return {slot:actual}
+  const path='slots/'+actual+'/config'
   try {
     const {revision}=await api(path)
     const result=await api(path+'/quick','PUT',{changes:{service_tier},revision})
-    return result.warning
+    return {slot:actual,warning:result.warning}
   } catch (error) {
-    return '槽位已创建，但 flex 设置失败，请在配置中核对。'+error.message
+    return {slot:actual,warning:'槽位已创建，但 flex 设置失败，请在配置中核对。'+error.message}
   }
 }
 export async function copy(text) {

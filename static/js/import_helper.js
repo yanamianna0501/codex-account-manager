@@ -102,7 +102,7 @@ export function parseAccounts(text,mode='auto',issues=[],previous=[]) {
 }
 
 export function assignSlots(items,slots,mode='sequence') {
-  const used=new Set([...reserved,...slots.flatMap(s=>[s.slot,s.canonical])])
+  const used=new Set([...reserved,...slots.flatMap(s=>[s.slot,s.canonical,...(s.aliases || [])])])
   for (const item of items) if (item.manual) used.add(item.slot)
   let next=2
   for (const item of items) {
@@ -127,7 +127,7 @@ export function assignSlots(items,slots,mode='sequence') {
 }
 
 export function targetSlot(name,slots) {
-  if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,239}$/.test(name)) return {error:'名称无效'}
+  if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,247}$/.test(name)) return {error:'名称无效'}
   const slot=slots.find(s=>s.slot===name)
   if (slot) {
     if (slot.symlink || (slot.canonical && slot.canonical!==name) || slot.canLogin===false ||

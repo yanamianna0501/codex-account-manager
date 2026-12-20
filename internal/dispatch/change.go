@@ -193,14 +193,34 @@ func (s State) SetDisabled(slot string, off bool, expected ...string) (M, error)
 var modelRE = regexp.MustCompile(`^[a-zA-Z0-9._:/-]{1,128}$`)
 
 func (s State) Init(slot, model, effort string, fast, shared bool) (M, error) {
-	if e := paths.Validate(slot); e != nil {
-		return nil, e
-	}
+	slot = strings.TrimSpace(slot)
 	l, e := s.Lock()
 	if e != nil {
 		return nil, e
 	}
 	defer l.Close()
+	if slot == "" {
+		used := map[string]bool{"acc1": true}
+		entries, e := os.ReadDir(s.P.Home)
+		if e != nil {
+			return nil, e
+		}
+		for _, entry := range entries {
+			if name, ok := strings.CutPrefix(entry.Name(), ".codex-"); ok && paths.Valid(name) {
+				used[name] = true
+			}
+		}
+		for n := 2; ; n++ {
+			candidate := fmt.Sprintf("acc%d", n)
+			if !used[candidate] {
+				slot = candidate
+				break
+			}
+		}
+	}
+	if e := paths.Validate(slot); e != nil {
+		return nil, e
+	}
 	if e = s.P.Guard(slot); e != nil {
 		return nil, e
 	}

@@ -1,4 +1,4 @@
-import { api, btn, copy, createSlot, esc, expectedAccount, icon, maskEmail, maskText, privacy, toast } from './ui.js'
+import { accountLabels, api, btn, copy, createSlot, esc, expectedAccount, icon, maskEmail, maskText, privacy, toast } from './ui.js'
 import { loginWarning, targetSlot, wipe } from './import_helper.js'
 import { totp } from './totp.js'
 
@@ -24,14 +24,14 @@ export function startQueue(modal,items,defaults,defaultMode,reload) {
     find('#queue-strip').innerHTML=items.map((row,i)=>{
       const current=index===i
       const label=labels[row.status] || (current?'进行中':'等待')
-      return `<span class="badge ${colors[row.status] || (current?'purple':'neutral')}" title="${esc(row.slot)} · ${label}">${i+1} ${label}</span>`
+      return `<span class="badge ${colors[row.status] || (current?'purple':'neutral')}" title="第 ${i+1} 项 · ${label}">${i+1} ${label}</span>`
     }).join('')
     find('#queue-strip').children[index]?.scrollIntoView({block:'nearest',inline:'nearest'})
   }
   function summary() {
-    const remaining=items.filter(row=>row.created && row.status!=='done').map(row=>row.slot)
+    const remaining=items.flatMap((row,i)=>row.created && row.status!=='done'?['第 '+(i+1)+' 项']:[])
     body.innerHTML=`<h2>导入完成</h2><p>${counts()}</p>
-      <div class="import-results">${items.map(row=>`<div class="line"><b class="mono">${esc(row.slot)}</b>
+      <div class="import-results">${items.map((row,i)=>`<div class="line"><b class="mono">第 ${i+1} 项</b>
         <span class="badge ${colors[row.status]}">${labels[row.status]}</span></div>`).join('')}</div>
       ${remaining.length?'<aside>以下新建槽位已跳过或失败，仍保留在本机，请核对后按需删除：'+esc(remaining.join('、'))+'</aside>':''}
       <span class="green">${icon('check')} 已清空导入界面中的凭据，请留意剪贴板内容。</span>`
@@ -43,7 +43,7 @@ export function startQueue(modal,items,defaults,defaultMode,reload) {
     item=items[index]
     if (!item) return summary()
     mode=defaultMode
-    body.innerHTML=`<div class="line"><h3>${index+1} / ${items.length} · ${esc(item.slot)}</h3><small id="import-counts"></small></div>
+    body.innerHTML=`<div class="line"><h3>${index+1} / ${items.length}</h3><small id="import-counts"></small></div>
       <div id="queue-strip" aria-label="队列状态"></div>
       <aside><b>请为每个账号使用全新的无痕窗口</b>，复制授权链接后粘贴打开，避免沿用上一个 OpenAI 账号的 Cookie。换号前请关闭所有无痕窗口。</aside>
       <div id="import-auth" role="status"></div><div id="credentials"></div>`
@@ -108,12 +108,13 @@ export function startQueue(modal,items,defaults,defaultMode,reload) {
       if (!overview || !targetSlot(slot,overview.slots).reuse) throw new Error('无法确认槽位仍可复用，请刷新后检查。')
     } else {
       find('#import-auth').textContent='正在新建槽位…'
-      const warning=await createSlot(slot,defaults)
+      const created=await createSlot(slot,defaults)
       if (!current()) return
+      item.slot=created.slot
       item.created=dirty=true
-      if (warning) item.configWarning=warning
+      if (created.warning) item.configWarning=created.warning
     }
-    const data=await api('slots/'+slot+'/login/start','POST',{mode})
+    const data=await api('slots/'+item.slot+'/login/start','POST',{mode})
     if (!current()) return cancel(data.sessionId)
     active=data.sessionId
     const isDevice=mode===device
@@ -162,7 +163,7 @@ export function startQueue(modal,items,defaults,defaultMode,reload) {
     const warning=mismatch || peers.length?'疑似浏览器 Cookie 串号导致重复登录或账号不一致':needsConfirm?'无法确认登录身份，请核对后继续':'登录完成，请核对提示后继续'
     find('#import-auth').innerHTML=`<aside role="alert"><b>${warning}</b><br>
       ${item.warning?esc(privacy?maskText(item.warning):item.warning)+'<br>':''}导入账号 ${identity(item.account)} · 当前登录 ${actual?identity(actual):'未知'}
-      ${peers.length?' · 同账号槽位 '+esc(peers.join('、')):''}</aside>
+      ${peers.length?' · 同账号槽位 '+esc(peers.map(accountLabels(overview.slots)).join('、')):''}</aside>
       <div class="import-actions">${btn('again','logout','登出并重登当前槽位')}
         ${btn('accept','next','确认无误，继续下一个','确认无误，继续下一个','primary')}</div>`
     button('again').onclick=()=>run(logout)

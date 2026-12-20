@@ -226,6 +226,25 @@ func fake(args string) int {
 				return 11
 			}
 			continue
+		case "thread/list":
+			if has("thread-error") {
+				fail()
+				continue
+			}
+			result = M{"data": []any{M{"id": TestThreadID, "name": nil, "preview": "hello", "model": nil, "updatedAt": 42, "tokensUsed": 123, "secret": "private"}, nil, M{"id": "bad; command"}}, "nextCursor": "more +/"}
+		case "thread/read", "thread/unarchive":
+			items := []M{
+				{"type": "userMessage", "content": []M{{"type": "text", "text": "question"}, {"type": "image", "url": "private"}}},
+				{"type": "agentMessage", "text": strings.Repeat("答", 800)},
+				{"type": "commandExecution", "output": "private"},
+			}
+			turns := make([]M, 30)
+			for i := range turns {
+				turns[i] = M{"items": items}
+			}
+			result = M{"thread": M{"id": p["threadId"], "cwd": nil, "turns": turns, "secret": "private"}}
+		case "thread/name/set", "thread/archive", "thread/delete":
+			result = M{}
 		case "account/read":
 			if len(p) != 1 || p["refreshToken"] != false {
 				return 12
@@ -317,3 +336,5 @@ func fake(args string) int {
 	}
 	return 0
 }
+
+const TestThreadID = "12345678-90ab-cdef-abcd-0123456789ab"

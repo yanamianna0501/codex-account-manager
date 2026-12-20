@@ -1,14 +1,32 @@
-import { $, api, btn, copy, expectedAccount, icon, localTime, localToday, privacy, setPrivacy, slotLabel, tick, toast, writeRouting } from './ui.js'
+import { $, accountLabels, api, btn, copy, expectedAccount, icon, localTime, localToday, privacy, setPrivacy, slotLabel, tick, toast, writeRouting } from './ui.js'
 import { availability, canReset, pinned, render, sortSlotsByQuota } from './cards.js'
 import { accountAgeDialog, accountNameDialog, activateDefault, autoBalanceDialog, balanceStatus, batchConfig, batchImport, config, confirmAction, deleteSlot,
-  login, newSlot, renameSlot } from './dialogs.js'
+  login, newSlot, renameSlot, accountMetaDialog, alertsDialog, trendDialog } from './dialogs.js'
+import { openSessions } from './sessions.js'
+import { openMaintenance } from './maintenance.js'
 
 let state, dragging, loading, lastRouting, polling=false, busy=0
 let refreshPending=false, refreshing=false, announcing=false
 function draw(live=false) {
   clearDrag()
   render(state,live)
-  balanceStatus(state.autoBalance)
+  balanceStatus(state.autoBalance,state.slots)
+}
+const notified=new Map()
+const notificationsEnabled=alerts=>alerts?.enabled && alerts.browserNotify && window.Notification?.permission==='granted'
+function notifyQuota({slots,alerts}) {
+  if (!notificationsEnabled(alerts)) return
+  const now=Date.now()
+  for (const s of slots) {
+    const level=s.quotaAlerts?.level
+    if (!['warn','crit'].includes(level) || !s.accountRef) continue
+    const key=s.accountRef+'-'+level
+    if (now-(notified.get(key)??-Infinity)<1800000) continue
+    try {
+      new window.Notification(level==='crit'?'额度严重不足':'额度预警',{body:slotLabel(s,slots.indexOf(s))+' · '+s.quotaAlerts.reasons.join('，')})
+      notified.set(key,now)
+    } catch { /* A revoked permission must not interrupt the overview. */ }
+  }
 }
 function syncStatus(message,error=false) {
   $('#sync').textContent=message
@@ -18,6 +36,8 @@ function actions() {
   $('#actions').innerHTML = btn('auto','reset','清除首选与冷却','清除首选与冷却','ghost',!canReset(state))+
     btn('new','plus','新建槽位','新建槽位 (N)')+btn('import','login','批量导入登录','批量导入登录 (I)')+
     btn('all','refresh','刷新全部','刷新全部 (R)','primary')+
+    btn('sessions','layers','对话')+
+    btn('maintenance','tune','维护与历史','维护与历史','ghost')+
     btn('privacy',privacy?'hide':'eye','隐私','隐私模式 (P)',privacy?'soft':'ghost',false,privacy)+
     btn('theme',document.documentElement.dataset.theme==='dark'?'sun':'moon','','切换主题','ghost')
 }
@@ -52,6 +72,7 @@ async function loadOverview(refresh) {
       refresh=true
     } while (refreshPending)
     state=data
+    notifyQuota(data)
     lastRouting=null
     draw()
     syncStatus('更新于 '+localTime(Date.now()/1000))
@@ -100,6 +121,10 @@ async function action(name,slot) {
     return
   }
   if (name==='auto-balance') return autoBalanceDialog(state,reload)
+  if (name==='alerts') return alertsDialog(reload)
+  if (name==='maintenance') return openMaintenance(state?.slots)
+  if (name==='sessions') return state ? openSessions(state.slots,slot) : toast('请等待账号概览加载完成')
+  const account=accountLabels(state?.slots)
   if (name==='batch-config') return batchConfig(state,reload)
   if (name==='import') return state ? batchImport(state,reload) : toast('请等待账号概览加载完成')
   if (name==='disable-duplicates') {
@@ -107,7 +132,7 @@ async function action(name,slot) {
     const conflicts=state.duplicateGroups.filter(g=>g.activeConflict)
     const keep=conflicts.map(g=>g.enabledSlots[0])
     const disable=conflicts.flatMap(g=>g.enabledSlots.slice(1))
-    return confirmAction('禁用冗余槽位','每组保留优先级最高的 '+keep.join('、')+'，将禁用 '+disable.join('、')+'。','确认禁用',
+    return confirmAction('禁用冗余槽位','每组保留优先级最高的 '+keep.map(account).join('、')+'，将禁用 '+disable.map(account).join('、')+'。','确认禁用',
       async ()=>{
         const latest=await api('overview?refresh=0')
         const current=latest.duplicateGroups.filter(g=>g.activeConflict)
@@ -140,7 +165,7 @@ async function action(name,slot) {
     const label={fiveHour:'5 小时剩余额度',weekly:'每周剩余额度',combined:'综合剩余额度',weeklyReset:'周重置优先'}[mode]
     const slots=sortSlotsByQuota(state.slots,mode,state.effectivePreferred,state.autoBalance).map(s=>s.slot)
     await routing('priority','PUT',{slots})
-    toast('已按'+label+'重排优先级：'+slots.join(' → '))
+    toast('已按'+label+'重排优先级：'+slots.map(account).join(' → '))
     return reload()
   }
   if (name==='all') return reload(true,true)
@@ -152,11 +177,13 @@ async function action(name,slot) {
       async ()=>{await writeRouting(version,reload,'routing/auto');toast('已恢复自动路由');reload()})
   }
   const index=state.slots.findIndex(s=>s.slot===slot)
-  const s=state.slots[index]
-  if (!s) return
+  if (index<0) return
+  const s={...state.slots[index],rank:index+1}
   const path='slots/'+s.canonical+'/'
+  if (name==='trend') return trendDialog(s)
   if (name==='copy') return copy(s.command)
   if (name==='account-name') return accountNameDialog(s,reload)
+  if (name==='account-meta') return accountMetaDialog(s,reload)
   if (name==='account-age') return accountAgeDialog(s,reload)
   if (name==='activate-default') return activateDefault(s,state,reload)
   if (name==='login') return login(s.canonical,reload,s)
@@ -165,13 +192,13 @@ async function action(name,slot) {
     if (s.activeLeaseCount>0 || s.unknownLeaseCount>0) return toast('该槽位仍有活跃或未知租约，请等待进程退出后刷新',true)
     return name==='rename' ? renameSlot(s,state,reload) : deleteSlot(s,reload)
   }
-  if (name==='logout') return confirmAction('登出 '+slotLabel(s),'登出后，槽位 '+slot+' 需要重新登录才能使用。','确认登出',
+  if (name==='logout') return confirmAction('登出 '+slotLabel(s),'登出后需要重新登录才能使用。','确认登出',
     async ()=>{await api(path+'logout','POST',expectedAccount(s));toast('已登出');reload()},true)
   if (name==='up'||name==='down') return move(slot,index+(name==='up'?-1:1))
   if (name==='refresh') {
     await api(path+'refresh','POST')
     await reload() // Recompute account groups for the other cards too.
-    toast(slot+' 已刷新')
+    toast(slotLabel(s)+' 已刷新')
     return
   }
   if (name==='pin' && s.disabled) return
@@ -203,7 +230,7 @@ document.addEventListener('keydown',e=>{
   const name={r:'all',n:'new',p:'privacy',i:'import'}[e.key.toLowerCase()]
   if (name) $('#actions [data-action="'+name+'"]').click()
 })
-$('#search').oninput=$('#filter').onchange=()=>{if (state) draw()}
+$('#search').oninput=$('#filter').onchange=$('#tag-filter').onchange=()=>{if (state) draw()}
 const cards=$('#cards')
 cards.ondragstart=e=>{
   const card=e.target.closest('article')
@@ -290,7 +317,9 @@ function mergeRouting(snapshot) {
   }).filter(g=>g.slots.length>1)
   state={...state,...snapshot,slots,duplicateGroups:groups}
 }
-const idle=()=>state && !document.hidden && !dragging && !busy && !loading && !$('#modal').querySelector('form')?.hasAttribute('aria-busy')
+// Hidden pages need poll completions only for opted-in browser notifications.
+const idle=()=>state && (!document.hidden || (state.alerts?.backgroundPollSec>0 && notificationsEnabled(state.alerts))) &&
+  !dragging && !busy && !loading && !$('#modal').querySelector('form')?.hasAttribute('aria-busy')
 async function pollRouting() {
   if (polling || !idle()) return
   const before=state
@@ -298,6 +327,7 @@ async function pollRouting() {
   try {
     const snapshot=await api('routing/state')
     if (!idle() || state!==before) return
+    if (snapshot.pollRevision && snapshot.pollRevision!==state.pollRevision) return reload()
     // The one-second timer already updates countdowns.
     const signature=JSON.stringify(snapshot,(key,value)=>key==='observedAt' || key==='remainingSec'?undefined:value)
     mergeRouting(snapshot)
