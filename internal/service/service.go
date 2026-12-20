@@ -3,8 +3,10 @@ package service
 
 import (
 	"context"
+	"maps"
 	"math"
 	"os"
+	"path/filepath"
 	"regexp"
 	"runtime"
 	"strings"
@@ -20,11 +22,15 @@ import (
 )
 
 type job struct {
-	id      string
-	expires time.Time
-	done    chan struct{}
-	history *ProbeHistory
-	data    M
+	id       string
+	expires  time.Time
+	done     chan struct{}
+	history  *ProbeHistory
+	data     M
+	age      ageObservation
+	verified string
+	auth     os.FileInfo
+	authErr  error
 }
 
 type Service struct {
@@ -35,7 +41,7 @@ type Service struct {
 	records switchstate.Store
 	ctx     context.Context
 	cancel  context.CancelFunc
-	// Lock order: runMu, mu, state.flock, config lock.
+	// Lock order: runMu, mu, state.flock, config or account metadata lock.
 	mu           sync.Mutex
 	cache        map[string]*job
 	workers      chan struct{}
@@ -67,6 +73,8 @@ func New(p paths.Paths) *Service {
 		intervalUnit: time.Second,
 	}
 	s.Logins = rpc.NewLogins(p, s.Invalidate)
+	s.Logins.OnLogin = s.recordLogin
+	s.Logins.OnAuthenticated = s.loginCompleted
 	s.probe = func(slot string, min float64) M {
 		home, e := p.Require(slot)
 		if e != nil {
@@ -126,6 +134,10 @@ func (s *Service) schedule(item M, refresh, automatic bool, min float64) *job {
 	}
 	j := &job{id: id, expires: time.Now().Add(s.ttl), done: make(chan struct{}), history: h}
 	s.cache[name] = j
+	home := ""
+	if item["slot"] == name && item["symlink"] != true {
+		home = wire.Str(item["home"])
+	}
 	go func() {
 		defer close(j.done)
 		select {
@@ -134,7 +146,18 @@ func (s *Service) schedule(item M, refresh, automatic bool, min float64) *job {
 		case <-s.ctx.Done():
 			return
 		}
-		j.data = h.Observe(s.probe(name, h.minimum()))
+		// Only metadata is used to detect replacement during or after account/read.
+		if path, e := s.P.Require(name); e == nil {
+			j.auth, j.authErr = os.Lstat(filepath.Join(path, "auth.json"))
+		} else {
+			j.authErr = e
+		}
+		raw := s.probe(name, h.minimum())
+		if raw["loggedIn"] == true && raw["stale"] != true {
+			j.verified = accountDigest(raw)
+		}
+		j.data = h.Observe(raw)
+		j.age = h.observeAge(raw, j.data, home)
 	}()
 	return j
 }
@@ -191,6 +214,9 @@ func (s *Service) plan(refresh bool, only string, automatic bool) (M, []*job, er
 		if !ok {
 			min = floor
 		}
+		if s.Logins.Active(map[string]string{wire.Str(item["canonical"]): ""}) {
+			min = math.Inf(1)
+		}
 		jobs[i] = s.schedule(item, refresh, automatic, min)
 	}
 	return result, jobs, nil
@@ -214,6 +240,7 @@ func (s *Service) Overview(refresh bool, only string, automatic bool) (M, error)
 		return nil, e
 	}
 	slots := result["slots"].([]M)
+	observations := make([]ageObservation, 0, len(jobs))
 	for i, item := range slots {
 		item["command"] = command(wire.Str(item["home"]))
 		cfg, e := s.Config.Get(wire.Str(item["canonical"]), false)
@@ -222,12 +249,33 @@ func (s *Service) Overview(refresh bool, only string, automatic bool) (M, error)
 		}
 		item["config"] = cfg
 		<-jobs[i].done
+		if jobs[i].age.key != "" {
+			observations = append(observations, jobs[i].age)
+		}
 		for k, v := range jobs[i].data {
-			if _, ok := item[k]; !ok {
+			if _, ok := item[k]; !ok && k != "accountAge" && k != "accountName" && k != "accountRef" {
 				item[k] = v
 			}
 		}
 	}
+	// Resolve after merging every slot, including duplicates. Dates and day
+	// counts stay fresh even when the underlying probe is served from cache.
+	ages, err := s.updateAges(observations...)
+	if err != nil {
+		result["ageWarning"] = "无法读取或保存账号存活日期，请检查配置目录和 account_ages.json。"
+	}
+	if err := s.attachAccountNames(slots, jobs); err != nil {
+		result["nameWarning"] = "无法读取或保存账号显示名，暂时显示槽位名。请检查配置目录和 account_names.json。"
+	}
+	now := time.Now()
+	for i, j := range jobs {
+		if r, ok := ages[j.age.key]; ok {
+			if age := r.view(now); age != nil {
+				slots[i]["accountAge"] = age
+			}
+		}
+	}
+	dispatch.Availability(result)
 	<-s.versionDone
 	result["version"] = s.version
 	if only != "" {
@@ -236,4 +284,48 @@ func (s *Service) Overview(refresh bool, only string, automatic bool) (M, error)
 	result["duplicateGroups"] = duplicates(slots)
 	result["autoBalance"] = s.Balance()
 	return result, nil
+}
+
+// RoutingState never schedules or waits for a probe. Use only unexpired,
+// completed evidence for the same physical directory and account epoch.
+func (s *Service) RoutingState() (M, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	l, e := s.State.Lock()
+	if e != nil {
+		return nil, e
+	}
+	defer l.Close()
+	data, e := s.State.Snapshot(true)
+	if e != nil {
+		return nil, e
+	}
+	cutoffs, _, err := s.records.Snapshot()
+	slots := data["slots"].([]M)
+	for _, item := range slots {
+		name := wire.Str(item["canonical"])
+		j := s.cache[name]
+		if err != nil || j == nil || j.id != item["identity"] || time.Now().After(j.expires) {
+			continue
+		}
+		select {
+		case <-j.done:
+			if j.history.switched == cutoffs[name] {
+				for _, k := range []string{"loggedIn", "rateLimits", "ordinaryUsageAllowed", "quotaSource", "stale", "probeError"} {
+					item[k] = j.data[k]
+				}
+			}
+		default:
+		}
+	}
+	dispatch.Availability(data)
+	for i, item := range slots {
+		view := M{}
+		for _, k := range []string{"slot", "canonical", "aliases", "activeLeaseCount", "unknownLeaseCount", "leaseStatus", "activeLeases", "leaseDiagnostics", "cooldown", "disabled"} {
+			view[k] = item[k]
+		}
+		slots[i] = view
+	}
+	data["autoBalance"] = maps.Clone(s.balance)
+	return data, nil
 }

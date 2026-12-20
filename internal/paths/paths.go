@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -18,6 +19,13 @@ import (
 )
 
 type Paths struct{ Home, Config, Cache, Manager, Bin, Priority, Disabled string }
+
+// ConfigDir returns the config root resolved by Env, before the dispatch suffix.
+func (p Paths) ConfigDir() string { return filepath.Dir(p.Config) }
+
+func (p Paths) ManagerConfig() string {
+	return filepath.Join(p.ConfigDir(), "codex-account-manager")
+}
 
 func Env() (Paths, error) {
 	home, err := os.UserHomeDir()
@@ -111,6 +119,9 @@ func contains(dir, path string) bool {
 	return e == nil && (rel == "." || filepath.IsLocal(rel))
 }
 
+// DirectoryKey maps the raw device:inode pair returned by ID to dispatch v2.
+func DirectoryKey(id string) string { return "id_" + wire.Hash(id)[:20] }
+
 func Key(path string) string {
 	// Resolve inventory aliases, but never open a FIFO or a file as a slot.
 	resolved, e := filepath.EvalSymlinks(path)
@@ -133,7 +144,7 @@ func Key(path string) string {
 	if e != nil {
 		return ""
 	}
-	return wire.Hash(id)[:16]
+	return DirectoryKey(id)
 }
 
 func (p Paths) Protected(slot string) bool {
@@ -196,7 +207,7 @@ func (p Paths) Mutable(slot string) (string, string, error) {
 	if !found {
 		return "", "", wire.Deny("槽位目录路径或大小写不匹配")
 	}
-	for _, other := range []string{p.Config, p.Cache, p.Manager} {
+	for _, other := range []string{p.Config, p.Cache, p.Manager, p.ManagerConfig()} {
 		if contains(path, other) {
 			return "", "", wire.Deny("槽位目录包含管理器或调度数据，无法操作")
 		}
@@ -215,7 +226,7 @@ func Real(path, primary string) (string, error) {
 	if e != nil {
 		return "", e
 	}
-	if wire.Hash(id)[:16] == Key(primary) || contains(path, primary) {
+	if DirectoryKey(id) == Key(primary) || contains(path, primary) {
 		return "", wire.Deny("主账号 acc1 及其目录别名受保护，禁止重命名或删除")
 	}
 	return id, nil
@@ -283,6 +294,19 @@ func Private(path string) error {
 	return e
 }
 
+// DirNames lists a real, owned directory without opening any of its entries.
+// A positive limit allows nonempty checks to stop at the first name.
+func DirNames(path string, limit int) ([]string, error) {
+	d, e := directory(path, false)
+	if e != nil {
+		return nil, e
+	}
+	defer d.Close()
+	names, e := d.Readdirnames(limit)
+	slices.Sort(names)
+	return names, e
+}
+
 func same(f *os.File, info os.FileInfo) bool {
 	cur, e := f.Stat()
 	return e == nil && os.SameFile(cur, info)
@@ -345,10 +369,18 @@ func Regular(path string) (bool, error) {
 
 func Read(path string) (string, error) { return Tail(path, 0) }
 func Tail(path string, n int64) (string, error) {
-	f, e := Open(path, os.O_RDONLY)
+	raw, e := read(path, n)
 	if errors.Is(e, os.ErrNotExist) {
 		return "", nil
 	}
+	return raw, e
+}
+
+// ReadRequired distinguishes an empty file from a missing one.
+func ReadRequired(path string) (string, error) { return read(path, 0) }
+
+func read(path string, n int64) (string, error) {
+	f, e := Open(path, os.O_RDONLY)
 	if e != nil {
 		return "", e
 	}

@@ -67,6 +67,12 @@ export function maskText(str) {
     .replace(/[^\s@/]+@[\w.-]+/g,maskEmail)
 }
 export const displayHome = s => privacy ? maskPath(s.home,s.slot) : s.home
+export const displayAccountName = s => privacy ? maskText(s.accountName) : s.accountName
+export function slotLabel(s) {
+  const name=displayAccountName(s)
+  return '槽位 '+s.slot+(name && name!==s.slot?' · 账号 '+name:'')
+}
+export const expectedAccount = s => s?.accountRef ? {expectedAccountRef:s.accountRef} : {}
 export const displayEmail = s => privacy ? maskEmail(s.account?.email) : s.account?.email
 export const displayWorkspace = s => privacy && s.account?.workspaceName ? '已隐藏工作区' : s.account?.workspaceName
 export function toast(message, error=false) {
@@ -76,8 +82,8 @@ export function toast(message, error=false) {
   $('#toasts').append(el)
   setTimeout(()=>el.remove(), 3600)
 }
-export async function api(path, method='GET', data) {
-  const options = { method, cache:'no-store', signal:AbortSignal.timeout(60000) }
+export async function api(path, method='GET', data, keepalive=false) {
+  const options = { method, cache:'no-store', signal:AbortSignal.timeout(60000), keepalive }
   if (method !== 'GET') {
     options.headers = {'Content-Type':'application/json'}
     options.body = JSON.stringify(data || {})
@@ -86,15 +92,58 @@ export async function api(path, method='GET', data) {
   const result = await res.json()
   if (!res.ok) {
     const errors = result.failed?.map(item=>item.slot+'：'+item.error).join('；')
-    throw new Error(result.error || errors || '本地服务请求失败')
+    let message=result.error || errors || '本地服务请求失败'
+    if (res.status===409) {
+      if (path.endsWith('/login/start')) message='暂时无法登录，请检查活跃或未知租约及进行中的登录。'+message
+      message+='。请刷新后重新确认。'
+    }
+    const committed=result.committed===true || result.phase==='journal_finalize_failed'
+    if (committed) message='文件已经切换，日志收尾失败。请先核对两个槽位的账号，切勿盲目重试互换（swap）！'+message
+    if (result.stage) {
+      const stage={directory:'目录',metadata:'元数据',routing:'调度',backups:'备份'}[result.stage]
+      message+='。失败阶段：'+(stage || result.stage)+'，'+(result.rolledBack?'已回滚':'未回滚')+
+        (result.cleanupPending?'，仍需清理':'，无待清理项')+'。请核对目录和备份。'
+    }
+    throw Object.assign(new Error(message),{status:res.status,details:result,committed})
   }
   return result
+}
+export async function writeRouting(version,reload,path,method='POST',data={}) {
+  try {
+    return await api(path,method,{...data,expectedRoutingVersion:version})
+  } catch (error) {
+    if (error.status===409) {
+      toast(error.message,true)
+      error.reported=true
+      await reload()
+    }
+    throw error
+  }
+}
+export async function createSlot(slot,{model,effort,service_tier,linkShared}) {
+  await api('slots','POST',{slot,model,effort,fast:service_tier==='priority',linkShared})
+  if (service_tier!=='flex') return
+  const path='slots/'+slot+'/config'
+  try {
+    const {revision}=await api(path)
+    const result=await api(path+'/quick','PUT',{changes:{service_tier},revision})
+    return result.warning
+  } catch (error) {
+    return '槽位已创建，但 flex 设置失败，请在配置中核对。'+error.message
+  }
 }
 export async function copy(text) {
   await navigator.clipboard.writeText(text)
   toast('已复制到剪贴板')
 }
 export const localTime = sec => sec ? new Date(sec*1000).toLocaleTimeString('zh-CN',{hour12:false}) : '—'
+export function localToday() {
+  const now = new Date(Date.now())
+  return [now.getFullYear(),now.getMonth()+1,now.getDate()].map(n=>String(n).padStart(2,'0')).join('-')
+}
+const ageSources = {manual:'手动设置',login:'管理器登录',usage:'最早用量估算',session:'最早会话估算',firstSeen:'首次记录估算'}
+export const ageDetail = age => age.startDate+' · '+ageSources[age.source]
+export const ageLabel = age => '已活 '+(age.days===0?'<1':(age.estimated?'≥':'')+age.days)+' 天'
 export const localDate = sec => new Date(sec*1000).toLocaleString('zh-CN',{month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hour12:false})
 export function tick() {
   document.querySelectorAll('[data-until]').forEach(el => {

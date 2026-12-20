@@ -4,8 +4,10 @@ package server
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"io"
 	"io/fs"
+	"maps"
 	"mime"
 	"net"
 	"net/http"
@@ -114,6 +116,10 @@ func (h Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		code, msg := wire.Public(e)
 		status = code
 		result = M{"error": msg}
+		var public *wire.Error
+		if errors.As(e, &public) {
+			maps.Copy(result, public.Details)
+		}
 	}
 	if status == 0 {
 		return
@@ -161,7 +167,7 @@ func (h Handler) route(w http.ResponseWriter, r *http.Request) (M, int, error) {
 	}
 	refresh := r.URL.Query()["refresh"]
 	result, e := h.api(method, url, body, len(refresh) == 1 && refresh[0] == "1")
-	if e == nil && url == "/api/config/batch-quick" && len(result["updated"].([]M)) == 0 {
+	if e == nil && url == "/api/config/batch-quick" && len(result["failed"].([]M)) == len(result["items"].([]M)) {
 		return result, 400, nil
 	}
 	return result, 200, e
@@ -189,9 +195,15 @@ var session = regexp.MustCompile(`^/api/login-sessions/([\w-]+)(/cancel)?$`)
 func (h Handler) api(method, url string, b M, refresh bool) (M, error) {
 	svc := h.Service
 	st := svc.State
+	version := wire.Str(b["expectedRoutingVersion"])
+	if _, ok := b["expectedRoutingVersion"]; ok && version == "" {
+		return nil, wire.Conflict("调度版本无效，请刷新后重试")
+	}
 	switch method + " " + url {
 	case "GET /api/health":
 		return M{"ok": true, "service": "codex-account-manager", "pid": os.Getpid()}, nil
+	case "GET /api/routing/state":
+		return svc.RoutingState()
 	case "GET /api/overview":
 		return svc.Overview(refresh, "", false)
 	case "GET /api/auto-balance":
@@ -202,9 +214,10 @@ func (h Handler) api(method, url string, b M, refresh bool) (M, error) {
 			return nil, e
 		}
 		delete(b, "runNow")
-		return svc.UpdateBalance(b, now)
+		delete(b, "expectedRoutingVersion")
+		return svc.UpdateBalance(b, now, version)
 	case "POST /api/auto-balance/run":
-		return svc.RunBalance()
+		return svc.RunBalance(version)
 	case "POST /api/config/batch-quick/preview":
 		return svc.Batch(b, true)
 	case "POST /api/config/batch-quick":
@@ -224,13 +237,13 @@ func (h Handler) api(method, url string, b M, refresh bool) (M, error) {
 		if e != nil {
 			return nil, e
 		}
-		return nil, st.SavePriority(list, nil)
+		return nil, st.SavePriority(list, M{"routingVersion": version})
 	case "POST /api/routing/auto":
 		clear, e := flag(b, "clearCooldowns", true)
 		if e != nil {
 			return nil, e
 		}
-		return nil, st.Reset(clear)
+		return nil, st.Reset(clear, version)
 	}
 	if m := session.FindStringSubmatch(url); m != nil {
 		if method == "GET" && m[2] == "" {
@@ -248,6 +261,29 @@ func (h Handler) api(method, url string, b M, refresh bool) (M, error) {
 	if e := paths.Validate(slot); e != nil {
 		return nil, e
 	}
+	var refs service.AccountRefs
+	if method == "DELETE" && !slash || action == "account-age" || action == "account-name" || action == "activate-default" || action == "logout" {
+		keys := []string{"accountRef", "expectedAccountRef"}
+		if action != "activate-default" && action != "account-name" {
+			keys = append(keys, "expectedTargetAccountRef")
+		}
+		for _, key := range keys {
+			if v, ok := b[key]; ok {
+				ref := wire.Str(v)
+				if ref == "" || refs.Source != "" && ref != refs.Source {
+					return nil, wire.Conflict("账号标识无效，请刷新后重试")
+				}
+				refs.Source = ref
+				delete(b, key)
+			}
+		}
+		if v, ok := b["expectedTargetAccountRef"]; ok && action == "activate-default" {
+			refs.Target = wire.Str(v)
+			if refs.Target == "" {
+				return nil, wire.Conflict("主账号标识无效，请刷新后重试")
+			}
+		}
+	}
 	if method == "DELETE" && !slash {
 		backups, e := flag(b, "deleteBackups", false)
 		if e != nil {
@@ -257,9 +293,21 @@ func (h Handler) api(method, url string, b M, refresh bool) (M, error) {
 		if e != nil {
 			return nil, e
 		}
-		return svc.Delete(slot, wire.Str(b["confirmSlot"]), backups, logout)
+		return svc.Delete(slot, wire.Str(b["confirmSlot"]), backups, logout, refs.Source)
 	}
 	switch method + " " + action {
+	case "PUT account-name":
+		name, ok := b["accountName"].(string)
+		if !ok || refs.Source == "" || len(b) != 1 {
+			return nil, wire.Bad("请提交账号显示名 accountName 和对应的 accountRef")
+		}
+		return svc.SetAccountName(slot, refs.Source, name)
+	case "PUT account-age":
+		date, ok := b["startDate"].(string)
+		if !ok || len(b) != 1 {
+			return nil, wire.Bad("请仅提交字符串格式的 startDate，留空恢复自动估算")
+		}
+		return svc.SetAccountAge(slot, date, refs.Source)
 	case "POST rename":
 		return svc.Rename(slot, wire.Str(b["newSlot"]))
 	case "POST activate-default":
@@ -267,11 +315,11 @@ func (h Handler) api(method, url string, b M, refresh bool) (M, error) {
 		if e != nil {
 			return nil, e
 		}
-		return svc.Activate(slot, value(b, "mode", "swap"), restart)
+		return svc.Activate(slot, value(b, "mode", "swap"), restart, refs)
 	case "POST login/start":
 		return svc.Login(slot, value(b, "mode", "chatgpt"))
 	case "POST logout":
-		return nil, svc.Logout(slot)
+		return nil, svc.Logout(slot, refs.Source)
 	case "POST refresh":
 		automatic, e := flag(b, "automatic", false)
 		if e != nil {
@@ -279,11 +327,11 @@ func (h Handler) api(method, url string, b M, refresh bool) (M, error) {
 		}
 		return svc.Overview(true, slot, automatic)
 	case "POST pin":
-		return nil, st.Pin(slot)
+		return nil, st.Pin(slot, version)
 	case "POST enable", "POST disable":
-		return st.SetDisabled(slot, action == "disable")
+		return st.SetDisabled(slot, action == "disable", version)
 	case "POST cooldown/clear":
-		return nil, st.Clear(slot)
+		return nil, st.Clear(slot, version)
 	case "GET config":
 		return svc.ConfigOp(slot, "get", b)
 	case "PUT config/quick", "PUT config/raw", "POST config/restore":

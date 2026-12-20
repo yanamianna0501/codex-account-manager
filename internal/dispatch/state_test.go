@@ -41,11 +41,12 @@ func TestDiscoveryAndAlias(t *testing.T) {
 	Write(t, s.Priority, "# priority\n alias # first\nacc1\n a cc2")
 	d, e = s.Inventory()
 	Must(t, e)
-	Equal(t, d["order"].([]string)[:3], strings.Fields("alias acc2 acc3"))
+	Equal(t, d["order"].([]string)[:3], strings.Fields("acc1 acc2 acc3"))
 	item := d["slots"].([]M)[0]
 	Equal(t, item["protected"], true)
 	Equal(t, item["canonical"], "acc1")
-	Equal(t, item["symlink"], true)
+	Equal(t, item["symlink"], false)
+	Equal(t, item["aliases"], []string{"alias"})
 }
 
 func TestOverrides(t *testing.T) {
@@ -76,7 +77,7 @@ func TestDisablePinAndComments(t *testing.T) {
 	_, e := s.SetDisabled("alias", true)
 	Must(t, e)
 	Equal(t, Text(t, s.Disabled), "# keep\nacc2 # existing\n\n# last\nacc1\n")
-	Equal(t, paths.Exists(s.Pref), false)
+	Equal(t, Text(t, s.Pref), "acc1\n")
 	data, e := s.Inventory()
 	Must(t, e)
 	Equal(t, data["order"], []string{"acc3"})
@@ -109,7 +110,7 @@ func TestCooldownAuto(t *testing.T) {
 		t.Fatal(v)
 	}
 	Must(t, s.Pin("acc1"))
-	Equal(t, paths.Exists(cd), false)
+	Equal(t, paths.Exists(cd), true)
 	Write(t, cd, "9999999999\n")
 	Must(t, s.Reset(false))
 	Equal(t, paths.Exists(cd), true)
@@ -128,6 +129,11 @@ func TestLeases(t *testing.T) {
 	d, e := s.Inventory()
 	Must(t, e)
 	item := d["slots"].([]M)[0]
+	if proc.Signature(pid) == "" {
+		Equal(t, item["unknownLeaseCount"], 3)
+		return
+	}
+	Equal(t, item["unknownLeaseCount"], 1)
 	Equal(t, item["activeLeaseCount"], 2)
 	Equal(t, item["leases"].([]M)[0]["pid"], pid)
 }
@@ -230,7 +236,7 @@ func TestExhaustionAndMissing(t *testing.T) {
 		order := dispatch.QuotaOrder(slots, mode, "", false)
 		Equal(t, order[len(order)-7:], strings.Fields("five week negative limit spent out disabled"))
 		Equal(t, slices.Index(order, "both") < slices.Index(order, "none"), true)
-		Equal(t, dispatch.QuotaOrder(slots, mode, "week", false)[0], "week")
+		Equal(t, dispatch.QuotaOrder(slots, mode, "week", false)[0], order[0])
 	}
 }
 
@@ -262,8 +268,36 @@ func TestWeeklyResetTiesThresholdAndTiers(t *testing.T) {
 	slots[13]["accountGroupKey"] = "g"
 	slots[14]["accountGroupKey"] = "g"
 	slots[15]["cooldown"] = M{"until": c}
-	Equal(t, dispatch.QuotaOrder(slots, "weeklyReset", "", true), strings.Fields("early largerFive same threshold noFive smallWeek late expired invalid missing onlyWeek onlyFive low unknown dup cool zero out off"))
+	Equal(t, dispatch.QuotaOrder(slots, "weeklyReset", "", true), strings.Fields("early largerFive same threshold noFive smallWeek late expired invalid missing onlyWeek onlyFive low dup unknown cool zero out off"))
 	pinned := dispatch.QuotaOrder(slots, "weeklyReset", "dup", true)
 	Equal(t, pinned[0], "dup")
-	Equal(t, pinned[len(pinned)-5], "early")
+	Equal(t, pinned[len(pinned)-6], "early")
+}
+
+func TestAvailabilityDrivesQuota(t *testing.T) {
+	off := quota("off", 100, 100, 0)
+	off["disabled"] = true
+	out := quota("out", 100, 100, 0)
+	out["loggedIn"] = false
+	cool := quota("cool", 100, 100, 0)
+	cool["cooldown"] = M{"until": wire.Now() + 100}
+	stale := quota("stale", 99, 99, 0)
+	stale["stale"] = true
+	offline := quota("offline", 98, 98, 0)
+	offline["quotaSource"] = "rollout_cache"
+	unverified := quota("unverified", 100, 100, 0)
+	unverified["loggedIn"] = nil
+	limited := quota("limited", 100, 100, 0)
+	limited["ordinaryUsageAllowed"] = false
+	slots := []M{off, out, cool, stale, offline, unverified, limited, quota("exhausted", 95, 0, 0), quota("ready", 2, 1, 0)}
+	for i, reason := range []string{"disabled", "logged_out", "cooling", "unknown", "unknown", "unknown", "limited", "exhausted"} {
+		name := wire.Str(slots[i]["slot"])
+		data := M{"preferred": name, "slots": slots}
+		dispatch.Availability(data)
+		Equal(t, data["effectivePreferred"], nil)
+		Equal(t, data["preferredUnavailableReason"], reason)
+		Equal(t, slots[i]["eligible"], false)
+		Equal(t, slots[i]["quotaExhausted"], reason == "exhausted")
+		Equal(t, dispatch.QuotaOrder(slots, "combined", name, false), strings.Fields("ready stale offline unverified cool limited exhausted out off"))
+	}
 }

@@ -15,7 +15,10 @@ type Child struct {
 	once    sync.Once
 }
 
-func Start(cmd *exec.Cmd) (*Child, error) {
+func Start(cmd *exec.Cmd) (*Child, error)         { return start(cmd, false) }
+func StartCombined(cmd *exec.Cmd) (*Child, error) { return start(cmd, true) }
+
+func start(cmd *exec.Cmd, combined bool) (*Child, error) {
 	r, in, e := os.Pipe()
 	if e != nil {
 		return nil, e
@@ -29,6 +32,9 @@ func Start(cmd *exec.Cmd) (*Child, error) {
 	defer w.Close()
 	cmd.Stdin = r
 	cmd.Stdout = w
+	if combined {
+		cmd.Stderr = w
+	}
 	c := &Child{In: in, Out: out, Done: make(chan struct{}), cmd: cmd}
 	if e = c.group.start(cmd); e != nil {
 		in.Close()

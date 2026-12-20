@@ -14,7 +14,7 @@ func scan(d *os.File, device uint64, protected string, remove bool) error {
 	if e != nil {
 		return e
 	}
-	if !owned(d, false) || dev != device || wire.Hash(id)[:16] == protected {
+	if !owned(d, false) || dev != device || DirectoryKey(id) == protected {
 		return wire.Deny("拒绝删除挂载目录或主账号目录")
 	}
 	entries, e := d.ReadDir(-1)

@@ -2,6 +2,7 @@ package tomlcfg_test
 
 import (
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -130,4 +131,23 @@ func TestRestoreRetentionPreview(t *testing.T) {
 		Must(t, e)
 	}
 	Equal(t, len(data["backups"].([]string)), 20)
+}
+
+func TestStrictCredentialsAndVanishedBackup(t *testing.T) {
+	p := Home(t)
+	s := tomlcfg.Store{P: p}
+	path := filepath.Join(p.Slot("acc1"), "config.toml")
+	for _, raw := range []string{"[broken", "cli_auth_credentials_store=42"} {
+		Write(t, path, raw)
+		_, e := s.CredentialsStore("acc1")
+		Code(t, e, 400)
+	}
+	Write(t, path, raw)
+	data, e := s.Save("acc1", "raw", M{"raw": `model="new"`})
+	Must(t, e)
+	name := wire.Str(data["backup"])
+	Must(t, os.Remove(filepath.Join(p.Manager, "config-backups", "acc1", name)))
+	_, e = s.Save("acc1", "restore", M{"filename": name})
+	Code(t, e, 404)
+	Equal(t, Text(t, path), `model="new"`)
 }

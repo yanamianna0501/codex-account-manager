@@ -95,12 +95,34 @@ func (s Store) Get(slot string, full bool) (M, error) {
 }
 
 func (s Store) CredentialsStore(slot string) (string, error) {
-	cfg, e := s.Get(slot, false)
-	return wire.Str(wire.Obj(cfg["quick"])["cli_auth_credentials_store"]), e
+	_, raw, e := s.read(slot)
+	if e != nil {
+		return "", e
+	}
+	doc, e := parse(raw)
+	if e != nil {
+		return "", wire.Bad(slot + " 的 config.toml 解析失败，无法确认凭据存储方式")
+	}
+	v, exists := doc["cli_auth_credentials_store"]
+	store, ok := v.(string)
+	if exists && (!ok || store != "file" && store != "keyring" && store != "auto") {
+		return "", wire.Bad(slot + " 的 cli_auth_credentials_store 无效，无法安全切换")
+	}
+	return store, nil
+}
+
+func changeStatus(exists bool, before, after string) string {
+	if before == after {
+		return "unchanged"
+	}
+	if !exists {
+		return "created"
+	}
+	return "changed"
 }
 
 func (s Store) Preview(slot string, changes M, order ...string) (M, error) {
-	_, raw, e := s.read(slot)
+	path, raw, e := s.read(slot)
 	if e != nil {
 		return nil, e
 	}
@@ -122,7 +144,7 @@ func (s Store) Preview(slot string, changes M, order ...string) (M, error) {
 			diffs = append(diffs, M{"key": k, "before": before[k], "after": after[k], "action": action})
 		}
 	}
-	return M{"slot": slot, "ok": true, "changed": raw != patched, "revision": wire.Hash(raw), "diffs": diffs, "error": nil}, nil
+	return M{"slot": slot, "ok": true, "changed": raw != patched, "status": changeStatus(paths.Exists(path), raw, patched), "revision": wire.Hash(raw), "diffs": diffs, "error": nil}, nil
 }
 
 func (s Store) Save(slot, action string, body M) (M, error) {
@@ -158,10 +180,7 @@ func (s Store) Save(slot, action string, body M) (M, error) {
 		after, e = Patch(before, wire.Obj(body["changes"]), wire.Keys(body["changes"], nil)...)
 	case "restore":
 		src := filepath.Join(folder, name)
-		if !paths.Exists(src) {
-			return nil, os.ErrNotExist
-		}
-		after, e = paths.Read(src)
+		after, e = paths.ReadRequired(src)
 	default:
 		return nil, os.ErrNotExist
 	}
@@ -172,8 +191,14 @@ func (s Store) Save(slot, action string, body M) (M, error) {
 		return nil, e
 	}
 	var backup any
-	if before != after || !paths.Exists(path) {
-		if paths.Exists(path) {
+	exists := paths.Exists(path)
+	status := changeStatus(exists, before, after)
+	if !exists && action != "quick" {
+		status = "created"
+	}
+	warning := ""
+	if status != "unchanged" {
+		if exists {
 			name = paths.Stamp() + ".toml"
 			backup = name
 			if e = paths.Write(filepath.Join(folder, name), before); e != nil {
@@ -183,21 +208,37 @@ func (s Store) Save(slot, action string, body M) (M, error) {
 		if e = paths.Write(path, after); e != nil {
 			return nil, e
 		}
-		names, e := list(folder)
-		if e != nil {
-			return nil, e
-		}
-		for _, old := range names[min(20, len(names)):] {
-			if e = os.Remove(filepath.Join(folder, old)); e != nil && !errors.Is(e, os.ErrNotExist) {
-				return nil, e
-			}
+		if e = prune(folder); e != nil {
+			warning = "配置已保存，旧备份清理失败。"
 		}
 	}
 	result, e := s.Get(slot, true)
-	if e == nil {
-		result["backup"] = backup
+	if e != nil || status != "unchanged" && (!paths.Exists(path) || result["raw"] != after) {
+		if status == "unchanged" {
+			return nil, e
+		}
+		result = summary(after)
+		result["raw"], result["revision"], result["backups"] = after, wire.Hash(after), []string{}
+		warning += "配置已保存，重新读取失败，请刷新确认。"
 	}
-	return result, e
+	result["backup"], result["status"] = backup, status
+	if warning != "" {
+		result["warning"] = warning
+	}
+	return result, nil
+}
+
+func prune(folder string) error {
+	names, e := list(folder)
+	if e != nil {
+		return e
+	}
+	for _, old := range names[min(20, len(names)):] {
+		if e = os.Remove(filepath.Join(folder, old)); e != nil && !errors.Is(e, os.ErrNotExist) {
+			return e
+		}
+	}
+	return nil
 }
 
 // PrepareMigration validates both folders before the slot moves. Collisions

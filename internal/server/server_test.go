@@ -2,6 +2,7 @@ package server_test
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -10,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/yanamianna0501/codex-account-manager/internal/lock"
 	"github.com/yanamianna0501/codex-account-manager/internal/paths"
 	"github.com/yanamianna0501/codex-account-manager/internal/server"
 	"github.com/yanamianna0501/codex-account-manager/internal/service"
@@ -228,7 +230,14 @@ func TestBatchPreviewPartialConflict(t *testing.T) {
 	}
 	body["revisions"] = rev
 	applied := c.post(path, body)
-	Equal(t, len(applied["updated"].([]any)), 2)
+	Equal(t, len(applied["updated"].([]any)), 1)
+	for i, status := range []string{"changed", "unchanged", "created"} {
+		Equal(t, wire.Obj(items[i])["status"], status)
+		if i == 0 {
+			status = "failed"
+		}
+		Equal(t, wire.Obj(applied["items"].([]any)[i])["status"], status)
+	}
 	Equal(t, wire.Obj(applied["failed"].([]any)[0])["slot"], "acc1")
 	Equal(t, Text(t, filepath.Join(c.p.Slot("acc3"), "config.toml")), "model = \"new\"\n")
 	for _, invalid := range []any{nil, []any{}, "bad"} {
@@ -466,4 +475,225 @@ func TestQuickEditsFollowRequestOrder(t *testing.T) {
 model = "demo"
 cli_auth_credentials_store = "file"
 `)
+}
+
+func TestAccountAgeHTTP(t *testing.T) {
+	c := setup(t)
+	const path = "slots/acc2/account-age"
+	valid := M{"startDate": "2024-02-29"}
+	for _, bad := range []any{nil, M{}, M{"startDate": nil}, M{"startDate": 123}, M{"startDate": "", "extra": true}} {
+		c.call("PUT", path, bad, 400)
+	}
+	for _, date := range []string{"2019-12-31", "2026-02-30", "2024-2-01", "2024-01-01 ", "2024-01-01T00:00:00Z",
+		time.Now().AddDate(0, 0, 1).Format(time.DateOnly)} {
+		c.call("PUT", path, M{"startDate": date}, 400)
+	}
+	for _, header := range []string{"Host", "Origin", "Content-Type", "Length"} {
+		r := request("PUT", "/api/"+path, `{"startDate":"2024-02-29"}`)
+		status := 403
+		switch header {
+		case "Host":
+			r.Host = "example.invalid"
+		case "Origin":
+			r.Header.Del("Origin")
+		case "Content-Type":
+			r.Header.Set(header, "text/plain")
+			status = 400
+		case "Length":
+			r.ContentLength = server.MaxBody + 1
+			status = 400
+		}
+		c.send(r, status)
+	}
+	c.call("PUT", "slots/missing/account-age", valid, 400)
+	c.call("POST", path, valid, 404)
+	got := c.call("PUT", path, valid, 200)
+	Equal(t, got["source"], "manual")
+	Equal(t, got["estimated"], false)
+	Equal(t, got["startDate"], valid["startDate"])
+	Equal(t, got["manualStartDate"], valid["startDate"])
+	Equal(t, got["canEdit"], true)
+	Equal(t, wire.Num(got["firstSeenAt"]) > 0, true)
+	for _, item := range c.get("overview")["slots"].([]any) {
+		Equal(t, wire.Obj(item)["accountAge"], got)
+	}
+	reset := c.call("PUT", path, M{"startDate": ""}, 200)
+	Equal(t, reset["manualStartDate"], "")
+	Equal(t, reset["source"], "firstSeen")
+	Equal(t, reset["estimated"], true)
+	Equal(t, reset["days"], 0.0)
+	Equal(t, reset["firstSeenAt"], got["firstSeenAt"])
+	Equal(t, c.post("slots/acc2/refresh", nil)["accountAge"], reset)
+	c.post("slots/acc2/logout", nil)
+	Equal(t, c.post("slots/acc2/refresh", nil)["accountAge"], nil)
+	rejected := c.call("PUT", path, valid, 409)
+	Equal(t, strings.Contains(wire.Str(rejected["error"]), "未登录"), true)
+	Link(t, c.p.Slot("acc1"), c.p.Slot("alias"))
+	c.call("PUT", "slots/alias/account-age", valid, 400)
+}
+
+func TestAccountAgeSuccessfulLoginOnly(t *testing.T) {
+	c := setup(t)
+	login := func(want string) {
+		t.Helper()
+		start := c.post("slots/acc1/login/start", nil)
+		for range 150 {
+			session := c.get("login-sessions/" + wire.Str(start["sessionId"]))
+			if session["status"] != "pending" {
+				Equal(t, session["status"], want)
+				Equal(t, session["warning"], nil)
+				return
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		t.Fatal("login timed out")
+	}
+	file := filepath.Join(c.p.ManagerConfig(), "account_ages.json")
+	fail := filepath.Join(c.p.Slot("acc1"), "login-error")
+	Write(t, fail, "")
+	login("failed")
+	Equal(t, paths.Exists(file), false)
+	Must(t, os.Remove(fail))
+	login("completed")
+	Equal(t, strings.Contains(Text(t, file), `"loggedInAt":`), true)
+	age := wire.Obj(c.post("slots/acc1/refresh", nil)["accountAge"])
+	Equal(t, age["source"], "login")
+	Equal(t, age["estimated"], false)
+	Equal(t, wire.Num(age["firstSeenAt"]) > 0, true)
+	c.post("slots/acc1/logout", nil)
+	Equal(t, c.post("slots/acc1/refresh", nil)["accountAge"], nil)
+	login("completed")
+	Equal(t, c.post("slots/acc1/refresh", nil)["accountAge"], age)
+}
+
+func TestAccountNameHTTP(t *testing.T) {
+	c := setup(t)
+	const path = "slots/acc2/account-name"
+	// The fixture returns the same email and workspace across all three slots.
+	overview := c.get("overview")
+	slot := wire.Obj(overview["slots"].([]any)[0])
+	ref := wire.Str(slot["accountRef"])
+	Equal(t, len(ref), 16)
+	Equal(t, slot["accountName"] != "acc1", true)
+	for _, bad := range []M{
+		{}, {"accountName": "missing ref"}, {"accountRef": ref, "accountName": true},
+		{"accountRef": ref, "accountName": " \t "}, {"accountRef": ref, "accountName": "x\ny"},
+		{"accountRef": ref, "accountName": strings.Repeat("名", 249)},
+		{"accountRef": ref, "accountName": "x", "slot": "acc1"},
+	} {
+		c.call("PUT", path, bad, 400)
+	}
+	req := request("PUT", "/api/"+path, "{}")
+	req.Header.Del("Origin")
+	c.send(req, 403)
+	body := M{"accountRef": ref, "accountName": "工作 <一>"}
+	c.call("PUT", path, M{"accountRef": "stale", "accountName": "x"}, 409)
+	got := c.call("PUT", path, body, 200)
+	Equal(t, got["accountName"], body["accountName"])
+	for _, raw := range c.get("overview")["slots"].([]any) {
+		s := wire.Obj(raw)
+		Equal(t, s["accountName"], body["accountName"])
+		Equal(t, s["accountRef"], ref)
+	}
+	Equal(t, c.post("slots/acc1/refresh", nil)["accountName"], body["accountName"])
+	names := Text(t, filepath.Join(c.p.ManagerConfig(), "account_names.json"))
+	Equal(t, strings.Contains(names, "example.invalid"), false)
+	c.post("slots/acc2/logout", nil)
+	c.call("PUT", path, body, 409)
+	Equal(t, c.post("slots/acc2/refresh", nil)["accountName"], nil)
+}
+
+func TestRoutingLeaseWithoutProbesAndVersionConflicts(t *testing.T) {
+	c := setup(t)
+	state := c.get("routing/state")
+	version := state["routingVersion"]
+	Equal(t, len(wire.Str(version)), 64)
+	key := paths.Key(c.p.Slot("acc2"))
+	file := filepath.Join(c.h.Service.State.Leases, fmt.Sprintf("%s.%d.http.lease", key, os.Getpid()))
+	lease, e := lock.Acquire(file, false)
+	Must(t, e)
+	defer lease.Close()
+	_, e = lease.WriteString(`{"mode":"ro","cwd":"/example","slot":"acc2"}`)
+	Must(t, e)
+	state = c.get("routing/state")
+	Equal(t, state["routingVersion"], version)
+	Equal(t, state["activeLeaseTotal"], 1.0)
+	Equal(t, state["unknownLeaseTotal"], 0.0)
+	Equal(t, state["leaseDiagnostics"], M{"active": 1.0, "unknown": 0.0, "expired": 0.0})
+	for _, v := range state["slots"].([]any) {
+		item := wire.Obj(v)
+		Equal(t, item["home"], nil)
+		Equal(t, item["account"], nil)
+		if item["slot"] == "acc2" {
+			Equal(t, item["leaseStatus"], "active")
+			Equal(t, wire.Obj(item["activeLeases"].([]any)[0])["mode"], "ro")
+		}
+	}
+	for _, action := range []string{"login/start", "logout"} {
+		c.call("POST", "slots/acc2/"+action, nil, 409)
+	}
+	for _, slot := range []string{"acc1", "acc2", "acc3"} {
+		Equal(t, paths.Exists(filepath.Join(c.p.Slot(slot), "calls")), false)
+	}
+	c.post("slots/acc2/pin", M{"expectedRoutingVersion": version})
+	next := c.get("routing/state")
+	Equal(t, next["routingVersion"] != version, true)
+	Equal(t, next["preferred"], "acc2")
+	Equal(t, next["effectivePreferred"], nil)
+	Equal(t, next["preferredUnavailableReason"], "unknown")
+	for method, url := range map[string]string{"PUT": "priority", "POST": "routing/auto"} {
+		c.call(method, url, M{"slots": []string{"acc1"}, "expectedRoutingVersion": version}, 409)
+	}
+	for _, url := range []string{"slots/acc1/pin", "auto-balance/run", "slots/acc1/disable", "slots/acc1/cooldown/clear"} {
+		c.call("POST", url, M{"expectedRoutingVersion": version}, 409)
+	}
+	c.call("PUT", "auto-balance", M{"enabled": true, "expectedRoutingVersion": version}, 409)
+	Equal(t, c.get("auto-balance")["enabled"], false)
+	d := c.get("overview")
+	Equal(t, d["routingVersion"], next["routingVersion"])
+	Equal(t, d["effectivePreferred"], "acc2")
+	Equal(t, c.get("routing/state")["effectivePreferred"], "acc2")
+	Equal(t, wire.Obj(d["slots"].([]any)[0])["availability"], "ready")
+	Write(t, filepath.Join(c.h.Service.State.Cooldowns, "acc2"), "9999999999\n123\n")
+	cd := c.get("routing/state")
+	Equal(t, cd["routingVersion"] != next["routingVersion"], true)
+	Equal(t, cd["preferredUnavailableReason"], "cooling")
+	Equal(t, cd["effectivePreferred"], nil)
+}
+
+func TestIdentityBindingAndBrokenMetadata(t *testing.T) {
+	c := setup(t)
+	slot := "slots/acc2"
+	home := c.p.Slot("acc2")
+	Empty(t, filepath.Join(home, "auth.json"), 10)
+	ref := c.post(slot+"/refresh", nil)["accountRef"]
+	for _, action := range []string{"activate-default", "logout"} {
+		c.call("POST", slot+"/"+action, M{"expectedAccountRef": "stale"}, 409)
+	}
+	c.call("POST", slot+"/activate-default", M{"expectedAccountRef": ref, "expectedTargetAccountRef": "stale"}, 409)
+	c.call("DELETE", slot, M{"confirmSlot": "acc2", "autoLogout": true, "expectedAccountRef": "stale"}, 409)
+	c.call("PUT", slot+"/account-age", M{"startDate": "", "expectedAccountRef": "stale"}, 409)
+	Equal(t, paths.Exists(filepath.Join(home, "logged-out")), false)
+	Equal(t, paths.Exists(filepath.Join(c.p.Slot("acc1"), "auth.json")), false)
+	c.call("PUT", slot+"/account-age", M{"startDate": "2024-01-01", "expectedAccountRef": ref}, 200)
+	Write(t, filepath.Join(home, "logged-out"), "")
+	c.call("POST", slot+"/logout", M{"expectedAccountRef": ref}, 409)
+	Must(t, os.Remove(filepath.Join(home, "logged-out")))
+	Must(t, paths.Private(c.p.Manager))
+	Write(t, filepath.Join(c.p.Manager, "switch_journal.json"), "{")
+	c.call("PUT", slot+"/account-age", M{"startDate": ""}, 409)
+	c.call("PUT", slot+"/account-name", M{"accountName": "x", "accountRef": ref}, 409)
+}
+
+func TestNoOpBatchDoesNotCreateConfig(t *testing.T) {
+	c := setup(t)
+	body := M{"changes": M{"model": nil}, "slots": []string{"acc2"}}
+	for _, suffix := range []string{"/preview", ""} {
+		result := c.post("config/batch-quick"+suffix, body)
+		Equal(t, wire.Obj(result["items"].([]any)[0])["status"], "unchanged")
+		if suffix == "" {
+			Equal(t, result["updated"], []any{})
+		}
+	}
+	Equal(t, paths.Exists(filepath.Join(c.p.Slot("acc2"), "config.toml")), false)
 }

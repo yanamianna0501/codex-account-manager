@@ -1,6 +1,7 @@
 package dispatch
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -11,7 +12,6 @@ import (
 
 	"github.com/yanamianna0501/codex-account-manager/internal/lock"
 	"github.com/yanamianna0501/codex-account-manager/internal/paths"
-	"github.com/yanamianna0501/codex-account-manager/internal/proc"
 	"github.com/yanamianna0501/codex-account-manager/internal/wire"
 )
 
@@ -32,7 +32,7 @@ func New(p paths.Paths) State {
 	}
 }
 
-func (s State) Lock() (*os.File, error) {
+func (s State) Lock(expected ...string) (*os.File, error) {
 	if e := paths.Private(s.P.Cache); e != nil {
 		return nil, e
 	}
@@ -42,6 +42,12 @@ func (s State) Lock() (*os.File, error) {
 	}
 	for _, dir := range []string{s.P.Config, s.Cooldowns, s.Leases} {
 		if e = paths.Private(dir); e != nil {
+			l.Close()
+			return nil, e
+		}
+	}
+	if len(expected) > 0 {
+		if e = s.CheckVersion(expected[0]); e != nil {
 			l.Close()
 			return nil, e
 		}
@@ -164,7 +170,7 @@ func cooldownTime(raw string) int64 {
 	return n
 }
 
-func (s State) cooldown(slot string) any {
+func (s State) cooldown(slot string, now int64) M {
 	path := filepath.Join(s.Cooldowns, slot)
 	if paths.CredentialName(slot) || paths.Link(path) {
 		return nil
@@ -178,7 +184,6 @@ func (s State) cooldown(slot string) any {
 	if e != nil {
 		return nil
 	}
-	now := time.Now().Unix()
 	if until <= now {
 		remove(path)
 		return nil
@@ -188,81 +193,6 @@ func (s State) cooldown(slot string) any {
 		stamp, _ = strconv.ParseInt(strings.TrimSpace(lines[1]), 10, 64)
 	}
 	return M{"until": until, "recordedAt": max(0, stamp), "remainingSec": until - now}
-}
-
-var pidRE = regexp.MustCompile(`^[0-9]{1,10}$`)
-
-func (s State) leases(slot string, strict bool) ([]M, error) {
-	files, e := os.ReadDir(s.Leases)
-	if e != nil {
-		return nil, e
-	}
-	result := []M{}
-	for _, f := range files {
-		rest, ok := strings.CutPrefix(f.Name(), slot+"@")
-		if !ok || !strings.HasSuffix(rest, ".lease") || !f.Type().IsRegular() {
-			continue
-		}
-		raw, _, _ := strings.Cut(rest, ".")
-		if !pidRE.MatchString(raw) {
-			continue
-		}
-		pid, _ := strconv.Atoi(raw)
-		if !proc.Alive(pid) {
-			continue
-		}
-		sig, e := paths.Read(filepath.Join(s.Leases, f.Name()))
-		if e != nil {
-			return nil, e
-		}
-		sig = strings.TrimSpace(sig)
-		current := proc.Signature(pid)
-		if sig != "" && sig != current && (current != "" || !strict) {
-			continue
-		}
-		fields := strings.SplitN(current, " ", 7)
-		item := M{"pid": pid, "file": f.Name(), "uid": nil, "startedAt": nil, "command": nil}
-		if uid, e := strconv.Atoi(fields[0]); e == nil {
-			item["uid"] = uid
-		}
-		if len(fields) >= 6 {
-			item["startedAt"] = strings.Join(fields[1:6], " ")
-		}
-		if len(fields) > 6 {
-			item["command"] = fields[6]
-		}
-		result = append(result, item)
-	}
-	return result, nil
-}
-
-func (s State) CheckLeases(homes map[string]string) error {
-	files, e := os.ReadDir(s.Leases)
-	if e != nil {
-		return e
-	}
-	for _, f := range files {
-		name, _, ok := strings.Cut(f.Name(), "@")
-		if !ok || !paths.Valid(name) || !strings.HasSuffix(f.Name(), ".lease") {
-			continue
-		}
-		match := homes[name] != ""
-		for _, id := range homes {
-			if wire.Hash(id)[:16] == s.key(name) {
-				match = true
-			}
-		}
-		if match {
-			leases, e := s.leases(name, true)
-			if e != nil {
-				return e
-			}
-			if len(leases) > 0 {
-				return wire.Conflict("该槽位仍有活跃租约，请等待相关进程退出后重试")
-			}
-		}
-	}
-	return nil
 }
 
 func (s State) Inventory() (M, error) {
@@ -299,51 +229,85 @@ func (s State) Snapshot(includeLeases bool) (M, error) {
 	if e != nil {
 		return nil, e
 	}
+	var links []string
 	for _, f := range dirs {
-		if n, ok := strings.CutPrefix(f.Name(), ".codex-"); ok && f.IsDir() {
+		n, ok := strings.CutPrefix(f.Name(), ".codex-")
+		if !ok || !paths.Valid(n) {
+			continue
+		}
+		if f.IsDir() {
 			candidates = append(candidates, n)
+		} else if f.Type()&os.ModeSymlink != 0 {
+			links = append(links, n)
 		}
 	}
+	// Preserve the first priority position but always display the primary as acc1.
+	byID := map[string]M{}
+	keys := map[string]string{}
 	slots, order := []M{}, []string{}
-	seen := map[string]bool{}
 	primary := s.key("acc1")
 	for _, name := range candidates {
-		if !paths.Valid(name) || seen[name] {
+		if !paths.Valid(name) || keys[name] != "" {
 			continue
 		}
-		seen[name] = true
 		id := s.key(name)
-		if id == "" || seen["#"+id] {
+		if id == "" {
 			continue
 		}
-		seen["#"+id] = true
-		leases := []M{}
-		if includeLeases {
-			leases, e = s.leases(name, false)
-			if e != nil {
-				return nil, e
-			}
+		keys[name] = id
+		if byID[id] != nil {
+			continue
 		}
+		canonical := s.canonical(name)
+		if id == primary {
+			name, canonical = "acc1", "acc1"
+		}
+		keys[name] = id
 		home := s.P.Slot(name)
 		off := disabled[name] || disabled["#"+id]
-		slots = append(slots, M{
-			"slot":             name,
-			"home":             home,
-			"canonical":        s.canonical(name),
-			"identity":         id,
-			"symlink":          paths.Link(home),
-			"protected":        name == "acc1" || id == primary,
-			"disabled":         off,
-			"cooldown":         s.cooldown(name),
-			"leases":           leases,
-			"activeLeaseCount": len(leases),
-		})
+		item := M{"slot": name, "canonical": canonical, "aliases": []string{}, "home": home, "identity": id,
+			"symlink": paths.Link(home), "protected": name == "acc1", "disabled": off, "cooldown": nil}
+		slots = append(slots, item)
+		byID[id] = item
 		if !off {
 			order = append(order, name)
 		}
 	}
+	for _, name := range links {
+		if id := s.key(name); byID[id] != nil {
+			keys[name] = id
+		}
+	}
+	observedAt := time.Now().Unix()
+	cooldowns := M{}
+	stamps := map[string][2]int64{}
+	for name, id := range keys {
+		item := byID[id]
+		if name != item["canonical"] {
+			item["aliases"] = append(item["aliases"].([]string), name)
+		}
+		if cd := s.cooldown(name, observedAt); cd != nil {
+			cooldowns[name] = cd
+			stamps[name] = [2]int64{cd["until"].(int64), cd["recordedAt"].(int64)}
+			cur := wire.Obj(item["cooldown"])
+			if cur == nil || cd["until"].(int64) > cur["until"].(int64) ||
+				cd["until"] == cur["until"] && cd["recordedAt"].(int64) > cur["recordedAt"].(int64) {
+				item["cooldown"] = cd
+			}
+		}
+	}
+	for _, item := range slots {
+		slices.Sort(item["aliases"].([]string))
+	}
+	off := []string{}
+	for name := range disabled {
+		if !strings.HasPrefix(name, "#") {
+			off = append(off, name)
+		}
+	}
+	slices.Sort(off)
 	var preferred any
-	if slices.Contains(order, pref) {
+	if pref != "" {
 		preferred = pref
 	}
 	overrides := M{}
@@ -353,5 +317,28 @@ func (s State) Snapshot(includeLeases bool) (M, error) {
 	if s.P.Disabled != "" {
 		overrides["CODEX_DISABLED"] = s.P.Disabled
 	}
-	return M{"priority": priority, "order": order, "slots": slots, "preferred": preferred, "overrides": overrides}, nil
+	// Exclude the countdown, probe cache and leases from optimistic concurrency.
+	raw, e := json.Marshal([]any{pref, priority, order, off, stamps, keys, overrides})
+	if e != nil {
+		return nil, e
+	}
+	result := M{"priority": priority, "order": order, "slots": slots, "preferred": preferred, "overrides": overrides,
+		"observedAt": observedAt, "disabled": off, "cooldowns": cooldowns, "routingVersion": wire.Hash(string(raw))}
+	if includeLeases {
+		stats, e := s.scanLeases(keys)
+		if e != nil {
+			return nil, e
+		}
+		active, expired, unknown := 0, 0, 0
+		for id, item := range byID {
+			v := stats[id]
+			v.attach(item)
+			active += len(v.active)
+			unknown += v.unknown
+			expired += v.expired
+		}
+		result["activeLeaseTotal"], result["unknownLeaseTotal"] = active, unknown
+		result["leaseDiagnostics"] = M{"active": active, "expired": expired, "unknown": unknown}
+	}
+	return result, nil
 }

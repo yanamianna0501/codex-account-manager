@@ -4,6 +4,8 @@ import (
 	"os"
 
 	"golang.org/x/sys/windows"
+
+	"github.com/yanamianna0501/codex-account-manager/internal/proc"
 )
 
 func acquire(f *os.File, wait bool) error {
@@ -16,3 +18,11 @@ func acquire(f *os.File, wait bool) error {
 }
 
 func busy(e error) bool { return e == windows.ERROR_LOCK_VIOLATION }
+
+// Windows has no dispatch flock protocol. A missing PID is inconclusive.
+func LeaseHeld(_ *os.File, pid int) (bool, error) {
+	if proc.Alive(pid) {
+		return true, nil
+	}
+	return false, os.ErrInvalid
+}

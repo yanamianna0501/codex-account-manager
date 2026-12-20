@@ -160,7 +160,12 @@ func fake(args string) int {
 		}
 	}
 	if args == "login status" {
+		if has("config-error") {
+			fmt.Fprintln(os.Stderr, "error reading config.toml")
+			return 1
+		}
 		if has("logged-out") {
+			fmt.Fprintln(os.Stderr, "Not logged in")
 			return 1
 		}
 		return 0

@@ -25,7 +25,9 @@ func Alive(pid int) bool {
 func Signature(pid int) string {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	out, e := exec.CommandContext(ctx, "ps", "-p", strconv.Itoa(pid), "-o", "uid=,lstart=,comm=").Output()
+	cmd := exec.CommandContext(ctx, "ps", "-p", strconv.Itoa(pid), "-o", "uid=,lstart=,comm=")
+	cmd.Env = append(cmd.Environ(), "LC_ALL=C", "TZ=UTC")
+	out, e := cmd.Output()
 	if e != nil {
 		return ""
 	}

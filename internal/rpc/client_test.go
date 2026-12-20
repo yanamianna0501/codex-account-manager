@@ -257,3 +257,16 @@ func TestPoolFallbackFollowsWireOrder(t *testing.T) {
 	result := rpc.Normalize(data, "rpc", nil)
 	Equal(t, wire.Obj(result["rateLimits"])["limitId"], "z")
 }
+
+func TestLoginStatusConfigErrorIsUnknown(t *testing.T) {
+	p := Home(t)
+	home := p.Slot("acc1")
+	Write(t, filepath.Join(home, "fail"), "")
+	configError := filepath.Join(home, "config-error")
+	Write(t, configError, "")
+	probe := func() any { return rpc.Probe(t.Context(), home, p.Bin, rpc.Timeout, 0)["loggedIn"] }
+	Equal(t, probe(), nil)
+	Must(t, os.Remove(configError))
+	Write(t, filepath.Join(home, "logged-out"), "")
+	Equal(t, probe(), false)
+}

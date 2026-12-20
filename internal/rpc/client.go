@@ -63,6 +63,10 @@ func start(home, bin string, persistent bool, args ...string) (*proc.Child, erro
 		cmd.Env = append(cmd.Env, pair)
 	}
 	cmd.Env = append(cmd.Env, "CODEX_HOME="+home)
+	// Codex can print the login-status verdict on stderr.
+	if slices.Equal(args, []string{"login", "status"}) {
+		return proc.StartCombined(cmd)
+	}
 	return proc.Start(cmd)
 }
 
@@ -78,7 +82,7 @@ func command(ctx context.Context, home, bin string, timeout time.Duration, persi
 	done := make(chan string, 1)
 	go func() {
 		var out bytes.Buffer
-		if len(args) == 1 && args[0] == "--version" {
+		if len(args) == 1 && args[0] == "--version" || slices.Equal(args, []string{"login", "status"}) {
 			io.Copy(&out, io.LimitReader(c.Out, 4096))
 		}
 		io.Copy(io.Discard, c.Out)
@@ -235,6 +239,19 @@ func (c *client) call(ctx context.Context, method string, params M) (any, error)
 	}
 }
 
+func (c *client) readAccount(ctx context.Context) (M, error) {
+	raw, e := c.call(ctx, "account/read", M{"refreshToken": false})
+	if e != nil {
+		return nil, e
+	}
+	account := wire.Obj(raw)
+	if _, ok := account["account"]; !ok {
+		return nil, wire.RPC("账号信息不可用")
+	}
+	account["loggedIn"] = account["account"] != nil
+	return account, nil
+}
+
 func live(ctx context.Context, home, bin string, reserve time.Duration, result M) error {
 	end, _ := ctx.Deadline()
 	init, cancel := context.WithDeadline(ctx, end.Add(-reserve))
@@ -244,22 +261,17 @@ func live(ctx context.Context, home, bin string, reserve time.Duration, result M
 		return e
 	}
 	defer c.close()
-	raw, e := c.call(init, "account/read", M{"refreshToken": false})
+	account, e := c.readAccount(init)
 	if e != nil {
 		return e
-	}
-	account := wire.Obj(raw)
-	if _, ok := account["account"]; !ok {
-		return wire.RPC("账号信息不可用")
 	}
 	for k, v := range account {
 		result[k] = v
 	}
-	result["loggedIn"] = account["account"] != nil
 	if account["account"] == nil {
 		return nil
 	}
-	raw, e = c.call(ctx, "account/rateLimits/read", M{"excludeResetCreditDetails": false})
+	raw, e := c.call(ctx, "account/rateLimits/read", M{"excludeResetCreditDetails": false})
 	if e != nil {
 		return e
 	}
@@ -274,6 +286,16 @@ func live(ctx context.Context, home, bin string, reserve time.Duration, result M
 	defer stop()
 	result["usage"], _ = c.call(usage, "account/usage/read", M{})
 	return nil
+}
+
+func explicitlyLoggedOut(out string) bool {
+	for _, line := range strings.Split(out, "\n") {
+		switch strings.TrimSuffix(strings.ToLower(strings.TrimSpace(line)), ".") {
+		case "not logged in", "logged out", "you are not logged in":
+			return true
+		}
+	}
+	return false
 }
 
 func Probe(parent context.Context, home, bin string, timeout time.Duration, cutoff float64) M {
@@ -293,8 +315,13 @@ func Probe(parent context.Context, home, bin string, timeout time.Duration, cuto
 			warning = "Codex 请求超时"
 		}
 		if result["loggedIn"] == nil && ctx.Err() == nil {
-			if code, _, err := command(ctx, home, bin, 3*time.Second, false, "login", "status"); err == nil {
-				result["loggedIn"] = code == 0
+			if code, out, err := command(ctx, home, bin, 3*time.Second, false, "login", "status"); err == nil {
+				switch {
+				case code == 0:
+					result["loggedIn"] = true
+				case explicitlyLoggedOut(out):
+					result["loggedIn"] = false
+				}
 			}
 		}
 		if result["loggedIn"] != false {

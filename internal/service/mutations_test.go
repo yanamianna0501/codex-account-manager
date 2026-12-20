@@ -3,6 +3,7 @@ package service
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -371,4 +372,163 @@ func TestBrokenJournalFailsClosed(t *testing.T) {
 	for _, slot := range d["slots"].([]M) {
 		tk.Equal(t, slot["rateLimits"], nil)
 	}
+}
+
+func TestFinalizeSwitchFailureIsCommitted(t *testing.T) {
+	s := fixture(t)
+	tx, e := s.records.Begin("acc2", "swap")
+	tk.Must(t, e)
+	tk.Must(t, tx.Record("primary_replaced", ""))
+	err := finalizeSwitch(func(stage, backup string) error {
+		if stage == "completed" {
+			return os.ErrPermission
+		}
+		return tx.Record(stage, backup)
+	})
+	tk.Code(t, err, 500)
+	tk.Equal(t, err.(*wire.Error).Details, M{"phase": "journal_finalize_failed", "committed": true})
+	cutoffs, _, e := s.records.Snapshot()
+	tk.Must(t, e)
+	for _, name := range []string{"acc1", "acc2"} {
+		tk.Equal(t, math.IsInf(cutoffs[name], 1), true)
+	}
+}
+
+func TestSaveWarningInvalidatesCache(t *testing.T) {
+	s := fixture(t)
+	_, e := s.Overview(false, "acc2", false)
+	tk.Must(t, e)
+	folder := filepath.Join(s.P.Manager, "config-backups", "acc2")
+	tk.Must(t, paths.Private(folder))
+	// A directory masquerading as a backup makes listing fail after commit.
+	tk.Must(t, os.Mkdir(filepath.Join(folder, "20240101T000000.000000Z.toml"), 0700))
+	got, e := s.ConfigOp("acc2", "quick", M{"changes": M{"model": "new"}})
+	tk.Must(t, e)
+	tk.Equal(t, got["status"], "created")
+	tk.Equal(t, got["warning"] != nil, true)
+	tk.Equal(t, s.cache["acc2"] == nil, true)
+	tk.Equal(t, tk.Text(t, filepath.Join(s.P.Slot("acc2"), "config.toml")), got["raw"])
+}
+
+func TestAuthEpochAndAgeIsolation(t *testing.T) {
+	s := fixture(t)
+	slot := "acc2"
+	home := s.P.Slot(slot)
+	dir := filepath.Join(home, "sessions", "2021", "01", "01")
+	tk.Must(t, os.MkdirAll(dir, 0700))
+	tk.Write(t, filepath.Join(dir, "rollout-test.jsonl"), "")
+	id := "A"
+	s.probe = func(string, float64) M {
+		m := live(1, 2)
+		m["accountId"] = id
+		return m
+	}
+	tk.Equal(t, slotAge(t, s, slot)["startDate"], "2021-01-01")
+	id = "B"
+	tk.Equal(t, slotAge(t, s, slot)["source"], "firstSeen")
+	epoch := func() float64 {
+		cutoffs, _, e := s.records.Snapshot()
+		tk.Must(t, e)
+		return cutoffs[slot]
+	}
+	start := wire.Now()
+	tk.Must(t, s.Logout(slot))
+	logout := epoch()
+	tk.Equal(t, logout >= start, true)
+	info, e := s.Login(slot, "chatgpt")
+	tk.Must(t, e)
+	for range 200 {
+		info, e = s.Logins.Get(wire.Str(info["sessionId"]))
+		tk.Must(t, e)
+		if info["status"] != "pending" {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	tk.Equal(t, info["status"], "completed")
+	tk.Equal(t, epoch() > logout, true)
+	again := New(s.P)
+	defer again.Close()
+	id = "C"
+	again.probe = s.probe
+	tk.Equal(t, slotAge(t, again, slot)["source"], "firstSeen")
+	again.probe = func(string, float64) M {
+		return M{"source": "rollout_cache", "loggedIn": true, "accountId": id, "snapshotTimestamp": logout, "rateLimits": live(99, 99)["rateLimits"]}
+	}
+	again.Invalidate(slot)
+	d, e := again.Overview(true, slot, false)
+	tk.Must(t, e)
+	tk.Equal(t, d["rateLimits"], nil)
+}
+
+func TestExpectedAccountRefFreshProbe(t *testing.T) {
+	s := fixture(t)
+	id := "A"
+	s.probe = func(string, float64) M {
+		m := live(1, 2)
+		m["accountId"] = id
+		return m
+	}
+	d, e := s.Overview(true, "acc2", false)
+	tk.Must(t, e)
+	id = "B"
+	ref := wire.Str(d["accountRef"])
+	tk.Code(t, s.Logout("acc2", ref), 409)
+	tk.Equal(t, paths.Exists(filepath.Join(s.P.Slot("acc2"), "logged-out")), false)
+}
+
+func TestMalformedConfigRejectsSwitch(t *testing.T) {
+	s := fixture(t)
+	tk.Empty(t, filepath.Join(s.P.Slot("acc2"), "auth.json"), 9)
+	for _, slot := range []string{"acc1", "acc2"} {
+		file := filepath.Join(s.P.Slot(slot), "config.toml")
+		tk.Write(t, file, "[broken")
+		_, e := s.Activate("acc2", "copy", false)
+		tk.Code(t, e, 400)
+		tk.Equal(t, paths.Exists(filepath.Join(s.P.Slot("acc1"), "auth.json")), false)
+		tk.Must(t, os.Remove(file))
+	}
+}
+
+func TestFailedBackupMergeRollsBackRename(t *testing.T) {
+	s, backup := migration(t)
+	// Colliding non-TOML files require a timestamp prefix. Make the
+	// resulting component too long to create during the final merge.
+	name := strings.Repeat("x", 240)
+	dest := filepath.Join(filepath.Dir(filepath.Dir(backup)), "next")
+	tk.Must(t, paths.Private(dest))
+	tk.Write(t, filepath.Join(filepath.Dir(backup), name), "old")
+	tk.Write(t, filepath.Join(dest, name), "keep")
+	prior := tk.Text(t, s.State.Priority)
+	_, e := s.Rename("acc2", "next")
+	tk.Code(t, e, 500)
+	tk.Equal(t, e.(*wire.Error).Details, M{"stage": "backups", "rolledBack": true, "cleanupPending": true})
+	tk.Equal(t, paths.Exists(s.P.Slot("acc2")), true)
+	tk.Equal(t, paths.Exists(s.P.Slot("next")), false)
+	tk.Equal(t, tk.Text(t, s.State.Priority), prior)
+	tk.Equal(t, tk.Text(t, s.State.Pref), "acc2\n")
+	tk.Equal(t, tk.Text(t, filepath.Join(s.State.Cooldowns, "acc2")), "9999999999\n100\n")
+	tk.Equal(t, paths.Exists(filepath.Join(s.State.Cooldowns, "next")), false)
+	tk.Equal(t, tk.Text(t, filepath.Join(dest, name)), "keep")
+}
+
+func TestExhaustedPinKeepsIntentAcrossBalance(t *testing.T) {
+	s := fixture(t)
+	tk.Must(t, s.State.Pin("acc3"))
+	s.probe = func(name string, _ float64) M {
+		if name == "acc3" {
+			return live(0, 100)
+		}
+		return live(25, 25)
+	}
+	d, e := s.Overview(true, "", false)
+	tk.Must(t, e)
+	tk.Equal(t, d["preferred"], "acc3")
+	tk.Equal(t, d["effectivePreferred"], nil)
+	tk.Equal(t, d["preferredUnavailableReason"], "exhausted")
+	tk.Equal(t, d["order"], []string{"acc1", "acc2", "acc3"})
+	b, e := s.RunBalance(wire.Str(d["routingVersion"]))
+	tk.Must(t, e)
+	tk.Equal(t, b["lastOrder"], d["order"])
+	tk.Equal(t, tk.Text(t, s.State.Pref), "acc3\n")
 }

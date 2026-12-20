@@ -63,6 +63,16 @@ func (s Store) Metadata() (M, error) {
 	return data, nil
 }
 
+// RecordAuth advances the cutoff independently of account/read succeeding.
+func (s Store) RecordAuth(slot string) error {
+	data, e := s.Metadata()
+	if e != nil {
+		return e
+	}
+	data[slot] = M{"authSwitchedAt": wire.Now()}
+	return s.save(meta, data)
+}
+
 func (s Store) Move(data M, slot, target string) error {
 	if data[slot] == nil && data[target] == nil {
 		return nil
@@ -116,10 +126,13 @@ func (s Store) Snapshot() (map[string]float64, any, error) {
 		last = wire.Str(entry["stage"])
 		for _, k := range names {
 			switch last {
-			case "started", "primary_replaced":
-				pending[k] = true
 			case "completed":
 				delete(pending, k)
+			case "rolled_back":
+				// Restored the prior state, including any earlier uncertainty.
+			default:
+				// A failed or unrecognized stage cannot authorize an offline read.
+				pending[k] = true
 			}
 		}
 	}

@@ -125,10 +125,10 @@ func (s *Service) Balance() M {
 	return result
 }
 
-func (s *Service) saveBalance(changes M) (M, error) {
+func (s *Service) saveBalance(changes M, expected string) (M, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	l, e := s.State.Lock()
+	l, e := s.State.Lock(expected)
 	if e != nil {
 		return nil, e
 	}
@@ -175,7 +175,7 @@ func (s *Service) loop() {
 			return
 		case <-s.wake:
 		default:
-			if _, e := s.run(true); e != nil {
+			if _, e := s.run(true, ""); e != nil {
 				s.mu.Lock()
 				s.balance["lastError"] = "无法保存均衡状态，请检查文件权限"
 				s.mu.Unlock()
@@ -185,14 +185,15 @@ func (s *Service) loop() {
 	}
 }
 
-func (s *Service) UpdateBalance(input M, now bool) (M, error) {
+func (s *Service) UpdateBalance(input M, now bool, version ...string) (M, error) {
 	changes, e := settings(input, false)
 	if e != nil {
 		return nil, e
 	}
 	s.runMu.Lock()
 	defer s.runMu.Unlock()
-	status, e := s.saveBalance(changes)
+	expected := first(version)
+	status, e := s.saveBalance(changes, expected)
 	if e != nil {
 		return nil, e
 	}
@@ -204,24 +205,34 @@ func (s *Service) UpdateBalance(input M, now bool) (M, error) {
 	default:
 	}
 	if now {
-		return s.run(false)
+		return s.run(false, expected)
 	}
 	return status, nil
 }
 
-func (s *Service) RunBalance() (M, error) {
+func (s *Service) RunBalance(version ...string) (M, error) {
 	s.runMu.Lock()
 	defer s.runMu.Unlock()
-	return s.run(false)
+	return s.run(false, first(version))
 }
 
-func (s *Service) run(automatic bool) (M, error) {
+func (s *Service) run(automatic bool, expected string) (M, error) {
 	status := M{"lastRunAt": time.Now().Unix(), "lastChanged": false, "lastReason": nil, "lastError": nil}
 	if s.P.Priority != "" || os.Getenv("CODEX_PRIORITY") != "" {
 		status["lastError"] = "环境变量 CODEX_PRIORITY 已生效，自动均衡跳过写入"
-		return s.saveBalance(status)
+		return s.saveBalance(status, expected)
+	}
+	if expected != "" {
+		l, e := s.State.Lock(expected)
+		if e != nil {
+			return nil, e
+		}
+		l.Close()
 	}
 	data, e := s.Overview(true, "", automatic)
+	if e == nil && expected != "" && data["routingVersion"] != expected {
+		return nil, wire.Conflict("调度状态已变化，请刷新后重试")
+	}
 	if s.ctx.Err() != nil {
 		return s.Balance(), nil
 	}
@@ -229,7 +240,7 @@ func (s *Service) run(automatic bool) (M, error) {
 		cfg := s.Balance()
 		pref := ""
 		if cfg["respectPreferred"] == true {
-			pref = wire.Str(data["preferred"])
+			pref = wire.Str(data["effectivePreferred"])
 		}
 		order := dispatch.QuotaOrder(data["slots"].([]M), wire.Str(cfg["mode"]), pref, cfg["demoteDuplicates"] == true)
 		changed := !slices.Equal(order, data["priority"].([]string))
@@ -248,8 +259,11 @@ func (s *Service) run(automatic bool) (M, error) {
 	if e != nil {
 		status["lastError"] = "均衡失败，请检查槽位、调度文件及权限"
 		if code, msg := wire.Public(e); code == 409 {
+			if expected != "" {
+				return nil, e
+			}
 			status["lastError"] = msg
 		}
 	}
-	return s.saveBalance(status)
+	return s.saveBalance(status, "")
 }

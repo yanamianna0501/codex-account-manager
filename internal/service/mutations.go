@@ -2,6 +2,7 @@ package service
 
 import (
 	"errors"
+	"math"
 	"os"
 	"path/filepath"
 	"time"
@@ -73,7 +74,14 @@ func (s *Service) Batch(body M, preview bool) (M, error) {
 			if preview {
 				items = append(items, data)
 			} else {
-				updated = append(updated, M{"slot": name, "backup": data["backup"]})
+				item := M{"slot": name, "backup": data["backup"], "status": data["status"], "ok": true}
+				if data["warning"] != nil {
+					item["warning"] = data["warning"]
+				}
+				items = append(items, item)
+				if data["status"] != "unchanged" {
+					updated = append(updated, item)
+				}
 			}
 			continue
 		}
@@ -83,22 +91,69 @@ func (s *Service) Batch(body M, preview bool) (M, error) {
 		} else if code >= 500 {
 			msg = "无法处理配置，请检查文件权限和 TOML 格式"
 		}
+		item := M{"slot": name, "ok": false, "status": "failed", "error": msg}
 		if preview {
-			items = append(items, M{"slot": name, "ok": false, "changed": false, "revision": nil, "diffs": []M{}, "error": msg})
-		} else {
-			failed = append(failed, M{"slot": name, "error": msg})
+			item["changed"], item["revision"], item["diffs"] = false, nil, []M{}
 		}
+		items = append(items, item)
+		failed = append(failed, item)
 	}
 	if preview {
 		return M{"ok": true, "items": items}, nil
 	}
-	return M{"ok": len(failed) == 0, "updated": updated, "failed": failed}, nil
+	return M{"ok": len(failed) == 0, "items": items, "updated": updated, "failed": failed}, nil
 }
 
 func (s *Service) Login(slot, mode string) (M, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.wait(slot)
+	l, e := s.lockAuth(slot)
+	if e != nil {
+		return nil, e
+	}
+	defer l.Close()
 	return s.Logins.Start(s.ctx, slot, mode)
+}
+
+func (s *Service) lockAuth(slot string) (*os.File, error) {
+	l, e := s.State.Lock()
+	if e != nil {
+		return nil, e
+	}
+	if e = s.checkAuth(slot); e != nil {
+		l.Close()
+		return nil, e
+	}
+	return l, nil
+}
+
+func (s *Service) checkAuth(slot string) error {
+	home, e := s.P.Require(slot)
+	if e != nil {
+		return e
+	}
+	id, e := paths.ID(home)
+	if e != nil {
+		return e
+	}
+	homes := map[string]string{slot: id}
+	if e = s.checkLogin(homes); e != nil {
+		return e
+	}
+	return s.State.CheckLeases(homes)
+}
+
+func (s *Service) loginCompleted(slot string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.invalidate(slot)
+	l, e := s.State.Lock()
+	if e != nil {
+		return e
+	}
+	defer l.Close()
+	return s.records.RecordAuth(slot)
 }
 
 func (s *Service) checkLogin(homes map[string]string) error {
@@ -108,28 +163,59 @@ func (s *Service) checkLogin(homes map[string]string) error {
 	return nil
 }
 
-func (s *Service) Logout(slot string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if e := s.checkLogin(map[string]string{slot: ""}); e != nil {
+func (s *Service) Logout(slot string, expected ...string) error {
+	binding, e := s.bind(slot, first(expected))
+	if e != nil {
 		return e
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.wait(slot)
+	l, e := s.lockAuth(slot)
+	if e != nil {
+		return e
+	}
+	defer l.Close()
+	if e = s.verify(slot, binding); e != nil {
+		return e
+	}
+	return s.logoutLocked(slot)
+}
+
+func (s *Service) logoutLocked(slot string) error {
 	if e := rpc.Logout(s.ctx, s.P, slot); e != nil {
 		return e
 	}
 	s.invalidate(slot)
+	if e := s.records.RecordAuth(slot); e != nil {
+		return &wire.Error{Status: 500, Message: "已登出，但保存账号切换时间失败，请检查管理器目录。"}
+	}
 	return nil
 }
 
-func (s *Service) Activate(slot, mode string, restart bool) (M, error) {
+type AccountRefs struct{ Source, Target string }
+
+func (s *Service) Activate(slot, mode string, restart bool, expected ...AccountRefs) (M, error) {
 	if mode != "swap" && mode != "copy" {
 		return nil, wire.Bad("切换模式应为 swap 或 copy，重启开关应为布尔值")
+	}
+	var refs AccountRefs
+	if len(expected) > 0 {
+		refs = expected[0]
+	}
+	source, e := s.bind(slot, refs.Source)
+	if e != nil {
+		return nil, e
+	}
+	target, e := s.bind("acc1", refs.Target)
+	if e != nil {
+		return nil, e
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.wait("acc1")
 	s.wait(slot)
-	if e := s.switchLocked(slot, mode); e != nil {
+	if e := s.switchLocked(slot, mode, source, target); e != nil {
 		return nil, e
 	}
 	result := M{"ok": true, "slot": slot, "mode": mode, "primary": "acc1", "daemonRestarted": false, "daemonNote": nil}
@@ -143,7 +229,7 @@ func (s *Service) Activate(slot, mode string, restart bool) (M, error) {
 	return result, nil
 }
 
-func (s *Service) switchLocked(slot, mode string) error {
+func (s *Service) switchLocked(slot, mode string, source, target *job) error {
 	l, e := s.State.Lock()
 	if e != nil {
 		return e
@@ -182,22 +268,43 @@ func (s *Service) switchLocked(slot, mode string) error {
 	if primaryStore == "keyring" && (mode == "swap" || !paths.Exists(filepath.Join(primary, "auth.json"))) {
 		return wire.Bad("acc1 使用系统钥匙串（keyring），无法互换或接收首次登录，请改为 file 后重试")
 	}
+	if e = s.verify(slot, source); e != nil {
+		return e
+	}
+	if e = s.verify("acc1", target); e != nil {
+		return e
+	}
 	tx, e := s.records.Begin(slot, mode)
 	if e != nil {
 		return e
 	}
 	e = s.P.Switch(slot, dst, src, mode, tx.Record)
-	if e == nil {
-		e = tx.Record("completed", "")
-	}
 	if tx.Stage != "" {
-		if e != nil && tx.Stage != "rolled_back" {
-			tx.Record("failed", "")
-		}
 		s.invalidate("acc1")
 		s.invalidate(slot)
 	}
-	return e
+	if e != nil {
+		if tx.Stage != "" && tx.Stage != "rolled_back" {
+			_ = tx.Record("failed", "")
+		}
+		return e
+	}
+	return finalizeSwitch(tx.Record)
+}
+
+// Both native file operations have committed. Never present a journal
+// failure as an invitation to repeat a swap.
+func finalizeSwitch(record paths.Record) error {
+	if e := record("completed", ""); e != nil {
+		_ = record("failed", "")
+		return &wire.Error{Status: 500, Message: "登录凭据文件已切换，但切换日志写入失败。请先核对两个账号，切勿直接重试 swap。",
+			Details: M{"committed": true, "phase": "journal_finalize_failed"}}
+	}
+	return nil
+}
+
+func changeError(stage string, rolledBack, pending bool, msg string) error {
+	return &wire.Error{Status: 500, Message: msg, Details: M{"stage": stage, "rolledBack": rolledBack, "cleanupPending": pending}}
 }
 
 func (s *Service) Rename(slot, target string) (M, error) {
@@ -226,7 +333,7 @@ func (s *Service) Rename(slot, target string) (M, error) {
 	if paths.Exists(dest) || s.P.Protected(target) {
 		return nil, wire.Bad("目标槽位或目录已存在或被主账号占用")
 	}
-	commit, e := s.State.PrepareChange(slot, target, id)
+	change, e := s.State.PrepareChange(slot, target, id)
 	if e != nil {
 		return nil, e
 	}
@@ -247,28 +354,53 @@ func (s *Service) Rename(slot, target string) (M, error) {
 	if e = os.Rename(src, dest); e != nil {
 		return nil, e
 	}
-	if e = s.records.Move(meta, slot, target); e == nil && migrate != nil {
+	stage := "metadata"
+	e = s.records.Move(meta, slot, target)
+	var warnings []string
+	if e == nil {
+		stage = "routing"
+		warnings, e = change.Commit()
+	}
+	// Merge backup histories last: a completed merge cannot be split safely.
+	if e == nil && migrate != nil {
+		stage = "backups"
 		e = migrate()
 	}
 	if e != nil {
+		s.invalidate(slot)
+		s.invalidate(target)
+		rolledBack := false
 		if now, _ := paths.ID(dest); now == id && !paths.Exists(src) && os.Rename(dest, src) == nil {
-			s.records.Restore(meta)
+			rolledBack = change.Rollback() == nil
+			if stage != "metadata" && s.records.Restore(meta) != nil {
+				rolledBack = false
+			}
 		}
-		return nil, e
+		message := "重命名失败，请核对槽位目录、调度文件和备份。"
+		if rolledBack {
+			message = "重命名失败，槽位目录与调度状态已回滚。"
+		}
+		if stage == "backups" {
+			message += "请核对备份目录。"
+		}
+		return nil, changeError(stage, rolledBack, !rolledBack || stage == "backups", message)
 	}
 	prev := s.cache[slot]
 	s.invalidate(slot)
 	s.invalidate(target)
 	if prev != nil && prev.id == paths.Key(dest) && prev.data["stale"] != true && prev.expires.After(time.Now()) {
 		// Keep the fresh payload but start a new history for the renamed slot.
-		prev.history = &ProbeHistory{switched: prev.history.switched}
+		prev.history = &ProbeHistory{switched: prev.history.switched, identitySince: prev.history.identitySince, identity: prev.history.identity}
 		s.cache[target] = prev
 	}
-	warnings, e := commit()
-	return M{"ok": true, "oldSlot": slot, "slot": target, "home": dest, "warnings": warnings}, e
+	return M{"ok": true, "oldSlot": slot, "slot": target, "home": dest, "warnings": warnings}, nil
 }
 
-func (s *Service) Delete(slot, confirm string, backups, logout bool) (M, error) {
+func (s *Service) Delete(slot, confirm string, backups, logout bool, expected ...string) (M, error) {
+	binding, e := s.bind(slot, first(expected))
+	if e != nil {
+		return nil, e
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.wait(slot)
@@ -287,7 +419,7 @@ func (s *Service) Delete(slot, confirm string, backups, logout bool) (M, error) 
 	if confirm != slot {
 		return nil, wire.Bad("请准确输入要删除的槽位名称")
 	}
-	commit, e := s.State.PrepareChange(slot, "", id)
+	change, e := s.State.PrepareChange(slot, "", id)
 	if e != nil {
 		return nil, e
 	}
@@ -312,16 +444,22 @@ func (s *Service) Delete(slot, confirm string, backups, logout bool) (M, error) 
 			}
 		}
 	}
+	if e = s.verify(slot, binding); e != nil {
+		return nil, e
+	}
 	if logout {
 		if now, _ := paths.Real(src, primary); now != id {
 			return nil, wire.Deny("槽位目录已变化")
 		}
 		auth := filepath.Join(src, "auth.json")
 		if paths.Exists(auth) && !paths.Link(auth) {
-			if e = rpc.Logout(s.ctx, s.P, slot); e != nil {
+			if e = s.logoutLocked(slot); e != nil {
 				return nil, e
 			}
-			s.invalidate(slot)
+			meta, e = s.records.Metadata()
+			if e != nil {
+				return nil, e
+			}
 		}
 	}
 	if e = paths.Tree(src, primary, id, false); e != nil {
@@ -330,27 +468,125 @@ func (s *Service) Delete(slot, confirm string, backups, logout bool) (M, error) 
 	if _, now, e := s.P.Mutable(slot); e != nil || now != id {
 		return nil, wire.Deny("槽位目录已变化")
 	}
-	if e = paths.Tree(src, primary, id, true); e != nil {
-		return nil, e
-	}
 	s.invalidate(slot)
-	if e = s.records.Move(meta, slot, ""); e != nil {
-		return nil, e
+	if e = paths.Tree(src, primary, id, true); e != nil {
+		return nil, changeError("directory", false, true, "删除过程已中断，目录可能仅部分删除，请核对剩余文件。")
 	}
-	warnings, e := commit()
+	incomplete := func(stage string) (M, error) {
+		return nil, changeError(stage, false, true, "槽位目录已删除，但清理未完成，请检查调度文件、切换记录和备份。")
+	}
+	if e = s.records.Move(meta, slot, ""); e != nil {
+		return incomplete("metadata")
+	}
+	warnings, e := change.Commit()
 	if e != nil {
-		return nil, e
+		return incomplete("routing")
 	}
 	if backup != "" {
 		current, e := s.Config.Existing(slot)
-		if e != nil {
-			return nil, e
-		}
-		if current == backup {
-			if e = paths.Tree(backup, primary, bid, true); e != nil {
-				return nil, e
-			}
+		if e != nil || current != backup || paths.Tree(backup, primary, bid, true) != nil {
+			return incomplete("backups")
 		}
 	}
 	return M{"ok": true, "slot": slot, "deleted": true, "warnings": warnings}, nil
+}
+
+func (s *Service) SetAccountAge(slot, date string, expected ...string) (M, error) {
+	if date != "" && !validDate(date, time.Now().Format(time.DateOnly)) {
+		return nil, wire.Bad("起始日期须为 2020-01-01 至今天的有效日期，格式为 YYYY-MM-DD")
+	}
+	return s.editAccount(slot, first(expected), func(j *job) (M, error) {
+		edit := j.age
+		edit.manual = &date
+		ages, e := s.updateAges(edit)
+		if e != nil {
+			return nil, e
+		}
+		age := ages[edit.key].view(time.Now())
+		if age == nil {
+			// A manual-only record can be cleared while live probes are unavailable.
+			return M{"accountAge": nil}, nil
+		}
+		return age, nil
+	})
+}
+
+func (s *Service) editAccount(slot, ref string, save func(*job) (M, error)) (M, error) {
+	if _, e := s.P.Require(slot); e != nil {
+		return nil, wire.Bad("槽位不存在或不可用，请选择真实槽位目录")
+	}
+	j, e := s.accountJob(slot, ref)
+	if e != nil {
+		return nil, e
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	l, e := s.State.Lock()
+	if e != nil {
+		return nil, e
+	}
+	defer l.Close()
+	if e = s.verify(slot, j); e != nil {
+		return nil, e
+	}
+	return save(j)
+}
+
+func first(values []string) string {
+	if len(values) > 0 {
+		return values[0]
+	}
+	return ""
+}
+
+func (s *Service) bind(slot, ref string) (*job, error) {
+	if ref == "" {
+		return nil, nil
+	}
+	return s.accountJob(slot, ref)
+}
+
+// Probe before taking the mutation locks. Only an identity from the current
+// account/read can satisfy a client reference, never a last-good fallback.
+func (s *Service) accountJob(slot, ref string) (*job, error) {
+	_, jobs, e := s.plan(ref != "", slot, false)
+	if errors.Is(e, os.ErrNotExist) {
+		return nil, wire.Bad("找不到该槽位")
+	}
+	if e != nil {
+		return nil, e
+	}
+	j := jobs[0]
+	<-j.done
+	if ref != "" && (j.verified == "" || j.verified[:16] != ref || j.age.key != j.verified) {
+		return nil, wire.Conflict("槽位账号已变化或无法确认，请刷新后重试")
+	}
+	return j, nil
+}
+
+// Called under mu and state.flock, immediately before the write.
+func (s *Service) verify(slot string, j *job) error {
+	if j == nil {
+		return nil
+	}
+	home, e := s.P.Require(slot)
+	if e != nil || s.cache[slot] != j || j.id != paths.Key(home) {
+		return wire.Conflict("槽位已变化，请刷新后重试")
+	}
+	auth, e := os.Lstat(filepath.Join(home, "auth.json"))
+	missing := errors.Is(e, os.ErrNotExist) && errors.Is(j.authErr, os.ErrNotExist)
+	if !missing && (e != nil || j.authErr != nil || !os.SameFile(auth, j.auth) || auth.Size() != j.auth.Size() || !auth.ModTime().Equal(j.auth.ModTime())) {
+		return wire.Conflict("登录凭据已变化，请刷新后重试")
+	}
+	cutoffs, _, e := s.records.Snapshot()
+	if e != nil || math.IsInf(cutoffs[slot], 1) || cutoffs[slot] != j.history.switched {
+		return wire.Conflict("无法确认槽位账号切换记录，请检查后刷新重试")
+	}
+	if e = s.checkLogin(map[string]string{slot: ""}); e != nil {
+		return e
+	}
+	if j.age.key == "" || j.verified != j.age.key {
+		return wire.Conflict("槽位未登录或无法确认账号，请登录后刷新")
+	}
+	return nil
 }

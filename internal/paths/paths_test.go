@@ -202,3 +202,23 @@ func TestStagingHomeReplaced(t *testing.T) {
 	Code(t, e, 403)
 	Equal(t, paths.Exists(filepath.Join(a, "auth.json")), false)
 }
+
+func TestManagerConfigRoot(t *testing.T) {
+	p := Home(t)
+	roaming := filepath.Join(p.Home, "roaming")
+	t.Setenv("APPDATA", roaming)
+	check := func(root string) {
+		t.Helper()
+		p, e := paths.Env()
+		Must(t, e)
+		Equal(t, p.ConfigDir(), root)
+		Equal(t, p.ManagerConfig(), filepath.Join(root, "codex-account-manager"))
+	}
+	check(os.Getenv("XDG_CONFIG_HOME"))
+	t.Setenv("XDG_CONFIG_HOME", "")
+	if runtime.GOOS == "windows" {
+		check(roaming)
+	} else {
+		check(filepath.Join(p.Home, ".config"))
+	}
+}

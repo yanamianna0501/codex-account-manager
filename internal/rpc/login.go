@@ -39,12 +39,14 @@ type session struct {
 }
 
 type LoginSessionManager struct {
-	mu       sync.Mutex
-	p        paths.Paths
-	sessions map[string]*session
-	complete func(string)
-	TTL      time.Duration
-	stopping bool
+	mu              sync.Mutex
+	p               paths.Paths
+	sessions        map[string]*session
+	complete        func(string)
+	OnLogin         func(M, int64) error
+	OnAuthenticated func(string) error
+	TTL             time.Duration
+	stopping        bool
 }
 
 func NewLogins(p paths.Paths, complete func(string)) *LoginSessionManager {
@@ -63,7 +65,7 @@ func (m *LoginSessionManager) Active(homes map[string]string) bool {
 			return true
 		}
 		for _, id := range homes {
-			if id != "" && paths.Key(m.p.Slot(name)) == wire.Hash(id)[:16] {
+			if id != "" && paths.Key(m.p.Slot(name)) == paths.DirectoryKey(id) {
 				return true
 			}
 		}
@@ -180,11 +182,33 @@ loop:
 			break loop
 		}
 	}
-	c.close()
+	if status == "completed" && m.OnAuthenticated != nil {
+		if e := m.OnAuthenticated(slot); e != nil {
+			m.mu.Lock()
+			s.data["warning"] = "登录成功，但未能保存账号切换时间，请检查管理器目录。"
+			m.mu.Unlock()
+		}
+	}
 	if status == "completed" && paths.CheckCLI(home) != nil {
 		status = "failed"
 		message = "登录后凭据文件或目录不安全"
 	}
+	// Bind the timestamp to the identity returned by this login connection,
+	// before the slot can be reused. The completion callback also runs on cancel.
+	if status == "completed" && m.OnLogin != nil {
+		at := time.Now().Unix()
+		read, cancel := context.WithTimeout(ctx, 2*time.Second)
+		account, e := c.readAccount(read)
+		cancel()
+		if e != nil || m.OnLogin(account, at) != nil {
+			m.mu.Lock()
+			if s.data["warning"] == nil {
+				s.data["warning"] = "登录成功，但未能记录账号登录日期"
+			}
+			m.mu.Unlock()
+		}
+	}
+	c.close()
 	if m.complete != nil {
 		m.complete(slot)
 	}

@@ -3,6 +3,7 @@ package service
 import (
 	"maps"
 	"math"
+	"regexp"
 	"strings"
 	"time"
 
@@ -24,6 +25,16 @@ func accountKey(s M) string {
 	}
 	if email := strings.TrimSpace(wire.Str(a["email"])); s["loggedIn"] == true && email != "" {
 		return "email:" + strings.ToLower(email) + "|" + wire.Str(a["workspaceName"])
+	}
+	return ""
+}
+
+// Account metadata follows the login, independent of the physical slot.
+var accountDigestRE = regexp.MustCompile(`^[0-9a-f]{64}$`)
+
+func accountDigest(data M) string {
+	if key := accountKey(data); key != "" {
+		return wire.Hash(key)
 	}
 	return ""
 }
@@ -89,6 +100,8 @@ func duplicates(slots []M) []M {
 // ProbeHistory has a single writer. Closing the job's done channel publishes it.
 type ProbeHistory struct {
 	switched, identitySince float64
+	sessionKey, sessionDate string
+	identity                string
 	good                    M
 	failures                int
 	retry                   time.Time
@@ -114,10 +127,15 @@ func (h *ProbeHistory) Observe(input M) M {
 	if attempt == nil {
 		attempt = time.Now().Unix()
 	}
-	if out || h.good != nil && changed(h.good, data) {
+	digest := accountDigest(input)
+	if out || h.good != nil && changed(h.good, data) || digest != "" && h.identity != "" && digest != h.identity {
+		h.sessionKey, h.sessionDate = "", ""
 		h.good = nil
 		h.identitySince = wire.Now()
 		h.failures = 0
+	}
+	if digest != "" || out {
+		h.identity = digest
 	}
 	if source == "rollout_cache" && !validSnapshot(data, h.minimum()) {
 		for _, k := range []string{"rateLimits", "rateLimitsByLimitId", "snapshotTimestamp"} {
@@ -133,7 +151,7 @@ func (h *ProbeHistory) Observe(input M) M {
 			valid = true
 		}
 	}
-	live := valid && !out && (source == "rpc" || source == "live" || source == nil && problem == nil)
+	live := valid && !out && input["stale"] != true && (source == "rpc" || source == "live" || source == nil && problem == nil)
 	h.retry = time.Time{}
 	switch {
 	case live:

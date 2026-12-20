@@ -56,13 +56,14 @@ func Decode(r io.Reader, v any) error {
 type Error struct {
 	Status  int
 	Message string
+	Details Object
 }
 
 func (e *Error) Error() string { return e.Message }
-func Bad(s string) error       { return &Error{400, s} }
-func Deny(s string) error      { return &Error{403, s} }
-func Conflict(s string) error  { return &Error{409, s} }
-func RPC(s string) error       { return &Error{502, s} }
+func Bad(s string) error       { return &Error{Status: 400, Message: s} }
+func Deny(s string) error      { return &Error{Status: 403, Message: s} }
+func Conflict(s string) error  { return &Error{Status: 409, Message: s} }
+func RPC(s string) error       { return &Error{Status: 502, Message: s} }
 func Public(err error) (int, string) {
 	var e *Error
 	switch {

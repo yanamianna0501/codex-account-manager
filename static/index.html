@@ -27,18 +27,18 @@
       <span class="hint">拖动卡片调整优先级</span>
       <div class="fleet-tools">
         <div class="sort-controls">
-          <select id="quota-sort-mode" aria-label="排序依据">
+          <select id="quota-sort-mode" disabled aria-label="排序依据">
             <option value="fiveHour">5h 剩余</option><option value="weekly">周剩余</option>
             <option value="combined">综合剩余</option>
             <option value="weeklyReset">周重置优先</option>
           </select>
-          <button type="button" id="quota-sort" data-action="quota-sort" disabled>按额度排序</button>
+          <button type="button" id="quota-sort" data-action="quota-sort" disabled>按额度重排全部</button>
         </div>
         <button type="button" id="auto-balance" data-action="auto-balance" disabled>自动均衡</button>
         <button type="button" id="batch-config" data-action="batch-config" disabled>批量配置</button>
       </div>
       <div class="filters">
-        <label class="search"><span id="lens"></span><input id="search" type="search" placeholder="搜索槽位、邮箱或工作区" aria-label="搜索账号"></label>
+        <label class="search"><span id="lens"></span><input id="search" type="search" placeholder="显示名、槽位、邮箱或工作区" aria-label="搜索账号"></label>
         <select id="filter" aria-label="按状态筛选">
           <option value="">全部状态</option><option>就绪</option><option>冷却中</option>
           <option>已禁用</option><option>未登录</option><option>额度受限</option><option>状态未知</option>
@@ -47,7 +47,7 @@
       </div>
     </div>
     <section id="cards" aria-label="槽位列表"></section>
-    <footer><span>Codex Account Manager</span><span>本机服务 · 127.0.0.1</span><span><kbd>P</kbd> 隐私　<kbd>R</kbd> 刷新全部　<kbd>N</kbd> 新建槽位</span></footer>
+    <footer><span>Codex Account Manager</span><span>本机服务 · 127.0.0.1</span><span><kbd>P</kbd> 隐私　<kbd>R</kbd> 刷新全部　<kbd>N</kbd> 新建槽位　<kbd>I</kbd> 批量导入登录</span></footer>
   </main>
   <dialog id="modal" aria-labelledby="modal-title"></dialog>
   <div id="toasts" role="status"></div>

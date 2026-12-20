@@ -9,11 +9,102 @@ import (
 )
 
 type rank struct {
-	name, group                string
-	tier, reset, score, second float64
+	name, group          string
+	tier                 int
+	reset, score, second float64
 }
 
 func remaining(v any) float64 { return 100 - wire.Num(wire.Obj(v)["usedPercent"]) }
+
+const (
+	pinned = iota
+	ready
+	duplicate
+	cached
+	unknown
+	blocked
+	loggedOut
+	disabled
+)
+
+type availability struct {
+	tier      int
+	state     string
+	reasons   []string
+	exhausted bool
+}
+
+func assess(s M, now float64) availability {
+	l := wire.Obj(s["rateLimits"])
+	five, week := remaining(l["fiveHour"]), remaining(l["weekly"])
+	a := availability{tier: ready, state: "ready", reasons: []string{}, exhausted: five <= 0 || week <= 0}
+	block := func(reason string, tier int) {
+		if len(a.reasons) == 0 {
+			a.state, a.tier = reason, tier
+		}
+		a.reasons = append(a.reasons, reason)
+	}
+	if s["disabled"] == true {
+		block("disabled", disabled)
+	}
+	if s["loggedIn"] == false {
+		block("logged_out", loggedOut)
+	}
+	if wire.Num(wire.Obj(s["cooldown"])["until"]) > now {
+		block("cooling", blocked)
+	}
+	if a.exhausted {
+		block("exhausted", blocked)
+	}
+	if s["ordinaryUsageAllowed"] == false || l["spendControlReached"] == true {
+		block("limited", blocked)
+	}
+	if a.tier == ready {
+		source := wire.Str(s["quotaSource"])
+		if source == "" {
+			source = wire.Str(s["source"])
+		}
+		switch {
+		case s["loggedIn"] != true || math.IsNaN(five) && math.IsNaN(week):
+			block("unknown", unknown)
+		case s["stale"] == true || source != "" && source != "rpc" && source != "live" || s["probeError"] != nil:
+			block("unknown", cached)
+		}
+	}
+	return a
+}
+
+// Availability uses the same evidence as quota sorting. A persisted pin
+// remains visible even when we cannot currently verify readiness.
+func Availability(data M) {
+	pref := wire.Str(data["preferred"])
+	data["effectivePreferred"], data["preferredUnavailableReason"] = nil, nil
+	if pref != "" {
+		data["preferredUnavailableReason"] = "missing"
+	}
+	now := wire.Now()
+	tiers := map[string]int{}
+	for _, s := range data["slots"].([]M) {
+		a := assess(s, now)
+		tiers[wire.Str(s["slot"])] = a.tier
+		s["availability"], s["blockingReasons"] = a.state, a.reasons
+		s["eligible"], s["quotaExhausted"] = a.tier == ready, a.exhausted
+		aliases, _ := s["aliases"].([]string)
+		if s["slot"] == pref || slices.Contains(aliases, pref) {
+			if a.tier == ready {
+				data["effectivePreferred"], data["preferredUnavailableReason"] = s["slot"], nil
+			} else {
+				data["preferredUnavailableReason"] = a.state
+			}
+		}
+	}
+	// Keep configured order within each tier. The raw priority list and card
+	// order are still available for manual editing.
+	if order, ok := data["order"].([]string); ok {
+		slices.SortStableFunc(order, func(a, b string) int { return cmp.Compare(tiers[a], tiers[b]) })
+	}
+}
+
 func rankSlot(s M, mode, preferred string, now float64) rank {
 	l := wire.Obj(s["rateLimits"])
 	five, week := remaining(l["fiveHour"]), remaining(l["weekly"])
@@ -29,17 +120,9 @@ func rankSlot(s M, mode, preferred string, now float64) rank {
 			r.score = .65*five + .35*week
 		}
 	}
-	switch {
-	case r.name == preferred:
-		r.tier = -1
-	case s["disabled"] == true:
-		r.tier = 4
-	case s["loggedIn"] == false:
-		r.tier = 3
-	case five <= 0 || week <= 0 || wire.Num(wire.Obj(s["cooldown"])["until"]) > now || s["ordinaryUsageAllowed"] == false || l["spendControlReached"] == true:
-		r.tier = 2
-	case math.IsNaN(r.score):
-		r.tier = 1
+	r.tier = assess(s, now).tier
+	if r.tier == ready && r.name == preferred {
+		r.tier = pinned
 	}
 	reset := wire.Num(wire.Obj(l["weekly"])["resetsAt"])
 	if mode == "weeklyReset" && week > 0 && reset > now && (l["fiveHour"] == nil || five >= 20) {
@@ -56,7 +139,7 @@ func QuotaOrder(slots []M, mode, preferred string, demote bool) []string {
 	}
 	tiers := func(a, b rank) int { return cmp.Compare(a.tier, b.tier) }
 	slices.SortStableFunc(ranked, func(a, b rank) int {
-		if a.tier != 0 || b.tier != 0 {
+		if a.tier != b.tier || a.tier != ready && a.tier != cached {
 			return tiers(a, b)
 		}
 		return cmp.Or(cmp.Compare(a.reset, b.reset), cmp.Compare(b.score, a.score), cmp.Compare(b.second, a.second))
@@ -64,9 +147,9 @@ func QuotaOrder(slots []M, mode, preferred string, demote bool) []string {
 	if demote {
 		seen := map[string]bool{}
 		for i, r := range ranked {
-			if r.tier <= 0 && r.group != "" {
+			if r.tier <= ready && r.group != "" {
 				if seen[r.group] {
-					ranked[i].tier = 1.5
+					ranked[i].tier = duplicate
 				}
 				seen[r.group] = true
 			}

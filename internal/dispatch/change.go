@@ -1,10 +1,10 @@
 package dispatch
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
-	"reflect"
 	"regexp"
 	"slices"
 	"strings"
@@ -33,12 +33,19 @@ func Names(input any) ([]string, error) {
 	return result, nil
 }
 
-func routingKey(data M) []any {
-	key := []any{data["priority"], data["preferred"]}
-	for _, s := range data["slots"].([]M) {
-		key = append(key, s["slot"], s["identity"], s["disabled"], wire.Obj(s["cooldown"])["until"])
+// CheckVersion must run under state.flock, in the same critical section as the write.
+func (s State) CheckVersion(expected string) error {
+	if expected == "" {
+		return nil
 	}
-	return key
+	current, e := s.Snapshot(false)
+	if e != nil {
+		return e
+	}
+	if current["routingVersion"] != expected {
+		return wire.Conflict("调度状态已变化，请刷新后重试")
+	}
+	return nil
 }
 
 func (s State) SavePriority(list []string, snapshot M) error {
@@ -53,20 +60,11 @@ func (s State) SavePriority(list []string, snapshot M) error {
 			seen[n] = true
 		}
 	}
-	l, e := s.Lock()
+	l, e := s.Lock(wire.Str(snapshot["routingVersion"]))
 	if e != nil {
 		return e
 	}
 	defer l.Close()
-	if snapshot != nil {
-		data, e := s.Snapshot(false)
-		if e != nil {
-			return e
-		}
-		if !reflect.DeepEqual(routingKey(snapshot), routingKey(data)) {
-			return wire.Conflict("调度状态已变化，请重新均衡")
-		}
-	}
 	return paths.Write(s.Priority, out.String())
 }
 
@@ -83,8 +81,8 @@ func remove(path string) error {
 	return nil
 }
 
-func (s State) Pin(slot string) error {
-	l, e := s.Lock()
+func (s State) Pin(slot string, expected ...string) error {
+	l, e := s.Lock(expected...)
 	if e != nil {
 		return e
 	}
@@ -100,17 +98,14 @@ func (s State) Pin(slot string) error {
 	if off[slot] || off[target] || off["#"+s.key(target)] {
 		return wire.Bad("请先启用该槽位")
 	}
-	if e = paths.Write(s.Pref, target+"\n"); e != nil {
-		return e
-	}
-	return remove(filepath.Join(s.Cooldowns, target))
+	return paths.Write(s.Pref, target+"\n")
 }
 
-func (s State) Clear(slot string) error {
+func (s State) Clear(slot string, expected ...string) error {
 	if e := paths.Validate(slot); e != nil {
 		return e
 	}
-	l, e := s.Lock()
+	l, e := s.Lock(expected...)
 	if e != nil {
 		return e
 	}
@@ -133,8 +128,8 @@ func (s State) clearWhere(matches func(string) bool) error {
 	return nil
 }
 
-func (s State) Reset(clear bool) error {
-	l, e := s.Lock()
+func (s State) Reset(clear bool, expected ...string) error {
+	l, e := s.Lock(expected...)
 	if e != nil {
 		return e
 	}
@@ -151,11 +146,11 @@ func (s State) Reset(clear bool) error {
 	return nil
 }
 
-func (s State) SetDisabled(slot string, off bool) (M, error) {
+func (s State) SetDisabled(slot string, off bool, expected ...string) (M, error) {
 	if e := paths.Validate(slot); e != nil {
 		return nil, e
 	}
-	l, e := s.Lock()
+	l, e := s.Lock(expected...)
 	if e != nil {
 		return nil, e
 	}
@@ -187,18 +182,10 @@ func (s State) SetDisabled(slot string, off bool) (M, error) {
 	if e = paths.Write(s.Disabled, out.String()); e != nil {
 		return nil, e
 	}
-	if off {
-		pref, e := s.preferred()
-		if e != nil {
+	if !off {
+		if e = s.clearWhere(matches); e != nil {
 			return nil, e
 		}
-		if matches(pref) {
-			if e = remove(s.Pref); e != nil {
-				return nil, e
-			}
-		}
-	} else if e = s.clearWhere(matches); e != nil {
-		return nil, e
 	}
 	return M{"disabled": off || still, "disabledByEnv": still}, nil
 }
@@ -295,22 +282,74 @@ func (s State) rewrite(path, slot, target string) (string, error) {
 	return out.String(), nil
 }
 
+// Change tracks only successfully applied routing edits. Expired lease
+// cleanup is deliberately never undone.
+type Change struct {
+	writes            map[string]string
+	removals, expired []string
+	warnings          []string
+	undo              []func() error
+}
+
+func (c *Change) Commit() ([]string, error) {
+	for path, after := range c.writes {
+		before, e := paths.ReadRequired(path)
+		missing := errors.Is(e, os.ErrNotExist)
+		if e != nil && !missing {
+			return nil, e
+		}
+		if e = paths.Write(path, after); e != nil {
+			return nil, e
+		}
+		c.undo = append(c.undo, func() error {
+			if raw, e := paths.ReadRequired(path); e != nil || raw != after {
+				return os.ErrInvalid
+			}
+			if missing {
+				return remove(path)
+			}
+			return paths.Write(path, before)
+		})
+	}
+	for _, path := range c.removals {
+		before, e := paths.ReadRequired(path)
+		if e != nil {
+			return nil, e
+		}
+		if e = remove(path); e != nil {
+			return nil, e
+		}
+		c.undo = append(c.undo, func() error {
+			if paths.Exists(path) {
+				return os.ErrExist
+			}
+			return paths.Write(path, before)
+		})
+	}
+	for _, path := range c.expired {
+		if e := remove(path); e != nil {
+			return nil, e
+		}
+	}
+	return c.warnings, nil
+}
+
+func (c *Change) Rollback() error {
+	var err error
+	for _, undo := range slices.Backward(c.undo) {
+		err = errors.Join(err, undo())
+	}
+	return err
+}
+
 // PrepareChange resolves aliases and validates all affected state before the
 // directory move. The caller holds state.flock through commit.
-func (s State) PrepareChange(slot, target, id string) (func() ([]string, error), error) {
-	if e := s.CheckLeases(map[string]string{slot: id}); e != nil {
-		return nil, e
-	}
-	files, e := os.ReadDir(s.Leases)
+func (s State) PrepareChange(slot, target, id string) (*Change, error) {
+	expired, e := s.guardLeases(map[string]string{slot: id})
 	if e != nil {
 		return nil, e
 	}
 	var removals []string
-	for _, f := range files {
-		if strings.HasPrefix(f.Name(), slot+"@") && strings.HasSuffix(f.Name(), ".lease") && f.Type().IsRegular() {
-			removals = append(removals, filepath.Join(s.Leases, f.Name()))
-		}
-	}
 	writes := map[string]string{}
 	for _, path := range []string{s.Priority, s.Disabled} {
 		ok, e := paths.Regular(path)
@@ -331,7 +370,7 @@ func (s State) PrepareChange(slot, target, id string) (func() ([]string, error),
 	if e != nil {
 		return nil, e
 	}
-	if pref == slot {
+	if pref == slot || pref != "" && s.key(pref) == paths.DirectoryKey(id) {
 		if target != "" {
 			writes[s.Pref] = target + "\n"
 		} else {
@@ -339,7 +378,6 @@ func (s State) PrepareChange(slot, target, id string) (func() ([]string, error),
 		}
 	}
 	cd := filepath.Join(s.Cooldowns, slot)
-	move := ""
 	if !paths.Link(cd) {
 		ok, e := paths.Regular(cd)
 		if e != nil {
@@ -357,12 +395,10 @@ func (s State) PrepareChange(slot, target, id string) (func() ([]string, error),
 					return nil, e
 				}
 				if !paths.Exists(dest) || cooldownTime(a) > cooldownTime(b) {
-					move = dest
+					writes[dest] = a
 				}
 			}
-			if move == "" {
-				removals = append(removals, cd)
-			}
+			removals = append(removals, cd)
 		}
 	}
 	warnings := []string{}
@@ -375,22 +411,5 @@ func (s State) PrepareChange(slot, target, id string) (func() ([]string, error),
 			warnings = append(warnings, fmt.Sprintf("环境变量 %s 仍引用槽位 %s，请更新启动环境并重启管理器。", env[0], slot))
 		}
 	}
-	return func() ([]string, error) {
-		for path, data := range writes {
-			if e := paths.Write(path, data); e != nil {
-				return nil, e
-			}
-		}
-		if move != "" {
-			if e := os.Rename(cd, move); e != nil {
-				return nil, e
-			}
-		}
-		for _, path := range removals {
-			if e := remove(path); e != nil {
-				return nil, e
-			}
-		}
-		return warnings, nil
-	}, nil
+	return &Change{writes: writes, removals: removals, warnings: warnings, expired: expired}, nil
 }
