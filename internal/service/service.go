@@ -36,6 +36,9 @@ type job struct {
 }
 
 type Service struct {
+	scanMu  sync.Mutex
+	scans   map[string]*rpc.RolloutMetrics
+	canary  canaryManager
 	P       paths.Paths
 	State   dispatch.State
 	Config  tomlcfg.Store
@@ -97,6 +100,7 @@ func New(p paths.Paths) *Service {
 
 func (s *Service) Close() {
 	s.cancel()
+	s.canary.shutdown()
 	// Synchronize with worker creation before waiting.
 	s.runMu.Lock()
 	s.runMu.Unlock()
@@ -300,6 +304,7 @@ func (s *Service) Overview(refresh bool, only string, automatic bool) (M, error)
 	}
 	dispatch.Availability(result)
 	s.attachAlerts(result, slots, jobs, now.Unix())
+	s.attachDegradation(slots)
 	<-s.versionDone
 	result["version"] = s.version
 	if only != "" {

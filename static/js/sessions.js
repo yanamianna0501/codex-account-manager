@@ -11,7 +11,7 @@ const action=(key,label,cls='ghost')=>
 function rowHTML(row,index,account) {
   return `<article class="surface session-row" data-index="${esc(index)}">
     <div class="line"><span class="badge purple">${esc(account(row))}</span>
-      <small>更新于 ${esc(stamp(row.updatedAt))}</small></div>
+      <small>更新于 ${esc(stamp(row.updatedAt))} ${row.degradation==='suspect'?'<span class="badge amber">模型或强度异常</span>':''}</small></div>
     <h3>${esc(title(row))}</h3>
     <small>${esc(visible(row.model || row.modelProvider || '未知模型'))} · ${esc(row.tokensUsed??'—')} tokens</small>
     <code>${esc(cwd(row))}</code>

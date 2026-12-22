@@ -314,3 +314,47 @@ func TestAvailabilityDrivesQuota(t *testing.T) {
 		Equal(t, dispatch.QuotaOrder(slots, "combined", name, false), strings.Fields("ready stale offline unverified cool limited exhausted out off"))
 	}
 }
+
+func TestDisableSlotsEnvironment(t *testing.T) {
+	s := setup(t)
+	s.P.Disabled = "acc2"
+	before, e := s.Inventory()
+	Must(t, e)
+	result, e := s.DisableSlots([]string{"acc1", "acc2"}, wire.Str(before["routingVersion"]))
+	Must(t, e)
+	Equal(t, result["skipped"], []string{"acc2"})
+	Equal(t, Text(t, s.Disabled), "acc1\n")
+}
+
+func TestDisableSlots(t *testing.T) {
+	s := setup(t)
+	Link(t, s.P.Slot("acc1"), s.P.Slot("alias"))
+	Must(t, s.Pin("alias"))
+	const initial = "# keep\n acc2 # existing"
+	Write(t, s.Disabled, initial)
+	before, e := s.Inventory()
+	Must(t, e)
+	version := wire.Str(before["routingVersion"])
+	for _, slots := range [][]string{nil, {"acc1", "../bad"}, {"acc1", "missing"}, make([]string, 101)} {
+		_, e = s.DisableSlots(slots, version)
+		Code(t, e, 400)
+		Equal(t, Text(t, s.Disabled), initial)
+	}
+	result, e := s.DisableSlots([]string{"alias", "acc2", "acc1", "acc3"}, version)
+	Must(t, e)
+	Equal(t, result["disabled"], []string{"acc1", "acc3"})
+	Equal(t, result["skipped"], []string{"acc2", "acc1"})
+	Equal(t, result["changed"], true)
+	Equal(t, Text(t, s.Disabled), initial+"\nacc1\nacc3\n")
+	Equal(t, Text(t, s.Pref), "acc1\n")
+	_, e = s.DisableSlots([]string{"acc3"}, version)
+	Code(t, e, 409)
+	after, e := s.Inventory()
+	Must(t, e)
+	Equal(t, result["routingVersion"], after["routingVersion"])
+	result, e = s.DisableSlots([]string{"alias"}, wire.Str(after["routingVersion"]))
+	Must(t, e)
+	Equal(t, result["changed"], false)
+	Equal(t, result["disabled"], []string{})
+	Equal(t, Text(t, s.Disabled), initial+"\nacc1\nacc3\n")
+}

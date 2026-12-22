@@ -692,8 +692,11 @@ await click('pin','work')
 assert.deepEqual(requests.at(-2),['/api/routing/auto','POST',{clearCooldowns:false,expectedRoutingVersion:newer}])
 assert.ok(get('#actions [data-action="auto"]').disabled)
 for (const action of ['pin','enable','disable','cooldown/clear']) {
+  const toggle=action==='enable' || action==='disable'
+  snapshot.slots[0].disabled=action==='enable'
   await click(action,'work')
-  assert.deepEqual(requests.at(-2),['/api/slots/work/'+action,'POST',{expectedRoutingVersion:version}])
+  if (toggle) assert.deepEqual(requests.at(-3),['/api/routing/state','GET'])
+  assert.deepEqual(requests.at(-2),['/api/slots/work/'+action,'POST',{expectedRoutingVersion:toggle?newer:version}])
 }
 await poll()
 await click('auto')
@@ -1279,3 +1282,198 @@ skipName.onclick()
 assert.ok(modal.open)
 assert.match(auth.innerHTML,/登录账号与卡密邮箱不一致/)
 modal.oncancel({preventDefault(){}})
+
+// Degradation stays independent of routing readiness and of the quota filters.
+{
+  const {degradationReport}=await import('../static/js/degradation.js')
+  const slots=[{...base,degradation:{status:'suspect',reason_summary:'<unsafe>'}},
+    {...base,slot:'acc2',canonical:'acc2',degradation:{status:'high_risk'}}]
+  get('#filter').value='degradation-suspect'
+  get('#search').value=get('#tag-filter').value=''
+  render({...data,slots})
+  assert.match(get('#cards').innerHTML,/&lt;unsafe&gt;.*降智 · 可疑/)
+  assert.match(get('#cards').innerHTML,/data-action="degradation"/)
+  assert.doesNotMatch(get('#cards').innerHTML,/降智 · 高风险|<unsafe>/)
+  get('#filter').value='degradation-high_risk'
+  render({...data,slots})
+  assert.match(get('#cards').innerHTML,/降智 · 高风险/)
+  get('#filter').value='degradation-insufficient'
+  render(data)
+  assert.match(get('#cards').innerHTML,/降智 · 数据不足/)
+  get('#filter').value=''
+  const report=degradationReport({counts:{suspect:1},ranking:[{slot:'acc1',score:50,reason_summary:'<signal>'}],
+    recent:[{slot:'acc1',record:{source:'dispatch',observed_model:'<model>',http_status:429}}]},()=> '账号 #1')
+  assert.match(report,/账号 #1.*&lt;signal&gt;.*429.*&lt;model&gt;/s)
+  assert.doesNotMatch(report,/<signal>|<model>|acc1/)
+}
+
+{
+  const {openDegradation}=await import('../static/js/degradation.js')
+  const calls=[], controls=new Map()
+  const control=k=>{
+    if (!controls.has(k)) controls.set(k,{})
+    return controls.get(k)
+  }
+  const body={querySelector:control,querySelectorAll:()=>[{value:'0'}]}
+  control('[data-summary]').querySelectorAll=()=>[]
+  modal.querySelector=k=>k==='.body'?body:control(k)
+  modal.showModal=()=>{}
+  const banner=get('#canary-progress')
+  banner.querySelector=control
+  const panel=control('[data-probe]')
+  Object.assign(panel,{isConnected:true,querySelector:control,querySelectorAll:()=>[],append:()=>{}})
+  document.createElement=()=>({})
+  control('[name=task]').value='pelican'
+  control('[name=effort]').value='default'
+  control('[name=mode]').value='direct'
+  const cfg={daily_budget:12,pelican_effort:'medium'}
+  const job={id:'demo',status:'running',completed:0,total:1,results:[]}
+  let poll,refreshes=0
+  globalThis.setTimeout=(fn,delay)=>{if(delay===1200)poll=fn}
+  globalThis.fetch=async (url,options)=>{
+    calls.push([url,options.method,options.body])
+    if (options.method==='PUT') Object.assign(cfg,JSON.parse(options.body))
+    const detail={slot:'acc1',settings:cfg,summary:{},reasons:[],baseline:[],recent:[],budget_remaining:12}
+    return {ok:true,json:async()=>url.endsWith('settings')?cfg:url.endsWith('/degradation')?detail:job}
+  }
+  await openDegradation(data.slots,()=>refreshes++)
+  assert.equal(calls.length,2)
+  assert.equal(calls[0][0],'/api/degradation/settings')
+  assert.equal(calls[1][0],'/api/maintenance/degradation')
+  assert.match(body.innerHTML,/今日剩余 12 次/)
+  for (const label of ['全选','清空','仅未测','仅异常']) assert.match(body.innerHTML,new RegExp(label))
+  assert.match(body.innerHTML,/<select name="task"><option value="pelican"(?: selected)?[^>]*>鹈鹕骑自行车 \(SVG\)/)
+  assert.match(body.innerHTML,/<option value="ciallo">Ciallo 快筛 \(颜文字\)<\/option>/)
+  assert.match(body.innerHTML,/鹈鹕推理强度<select name="pelican_effort">.*value="medium" selected/)
+  assert.match(body.innerHTML,/推理强度<select name="effort"><option value="default">跟随任务默认/)
+  const hint=control('[name=effort] option[value=default]')
+  assert.equal(hint.textContent,'跟随任务默认（medium）')
+  control('[name=task]').value='candy'
+  panel.onchange()
+  assert.equal(hint.textContent,'跟随任务默认')
+  for (const task of ['candy','code','constraint','all']) assert.ok(body.innerHTML.includes(`value="${task}"`))
+  const run=control('[data-run]')
+  assert.equal(run.disabled,false)
+  await run.onclick({currentTarget:run})
+  assert.deepEqual(calls[2].slice(0,2),['/api/degradation/batch','POST'])
+  assert.deepEqual(JSON.parse(calls[2][2]),{task:'candy',mode:'direct',slots:['acc1']})
+  assert.match(banner.innerHTML,/检测中/)
+  await control('[data-cancel]').onclick()
+  assert.equal(calls.at(-1)[0],'/api/degradation/jobs/demo/cancel')
+  job.status='cancelled'
+  job.results=[{slot:'acc1',records:[true,false].map(pass=>({task:'ciallo',pass}))},
+    {slot:'acc2',records:[{task:'pelican',outcome:'timeout',pass:false}]}]
+  await poll()
+  assert.match(panel.innerHTML,/颜文字命中.*未含颜文字/)
+  assert.equal(calls.at(-1)[0],'/api/degradation/jobs/demo')
+  assert.match(panel.innerHTML,/已取消/)
+  assert.match(panel.innerHTML,/一键禁用未通过（1）/)
+  assert.equal(refreshes,1)
+
+  for (const [,key] of body.innerHTML.matchAll(/<input type="number" name="(\w+)"/g)) {
+    Object.assign(control(`[name="${key}"]`),{reportValidity:()=>true,valueAsNumber:cfg[key]})
+  }
+  control('[name=pelican_effort]').value=''
+  await control('[data-save]').onclick()
+  const saved=calls.findLast(call=>call[0]==='/api/degradation/settings' && call[1]==='PUT')
+  assert.deepEqual(saved.slice(0,2),['/api/degradation/settings','PUT'])
+  assert.equal(JSON.parse(saved[2]).pelican_effort,'')
+  assert.match(body.innerHTML,/name="pelican_effort"><option value="" selected>跟随槽位配置/)
+
+  control('[name=task]').value='pelican'
+  control('[name=effort]').value='high'
+  await run.onclick({currentTarget:run})
+  assert.deepEqual(JSON.parse(calls.at(-1)[2]),{task:'pelican',mode:'direct',effort:'high',slots:['acc1']})
+  cfg.pelican_effort='medium'
+  await openDegradation(data.slots,()=>{},'acc1')
+  assert.match(control('[data-summary]').innerHTML,/禁用静置/)
+  control('[name=effort]').value=''
+  await run.onclick({currentTarget:run})
+  assert.deepEqual(calls.at(-1).slice(0,2),['/api/slots/acc1/degradation/probe','POST'])
+  assert.deepEqual(JSON.parse(calls.at(-1)[2]),{task:'pelican',mode:'direct',effort:''})
+}
+
+{
+  const {openPelicans}=await import('../static/js/degradation.js')
+  const digest='a'.repeat(64)
+  const record={slot:'acc1',id:'b'.repeat(64),svg_valid:true,svg_artifact_id:digest,pass:true,requested_effort:'medium',
+    review_status:'pending',output_tokens:44,observed_model:'<unsafe>',svg_primitives:8,svg_path_cmds:26,svg_bytes:341}
+  const calls=[]
+  let refreshed=0
+  const button={dataset:{verdict:'suspect'}}
+  const card={querySelectorAll:()=>[button],querySelector:()=>null}
+  const grid={querySelectorAll:()=>[card]}
+  const galleryActions={}
+  modal.querySelectorAll=()=>[]
+  modal.querySelector=k=>k==='.pelican-grid'?grid:k==='[data-gallery-actions]'?galleryActions:{}
+  globalThis.fetch=async (url,options)=>{
+    calls.push([url,options.method,options.body])
+    if(options.method==='POST') record.review_status=JSON.parse(options.body).verdict
+    return {ok:true,json:async()=>({items:[record]})}
+  }
+  await openPelicans(data.slots,()=>refreshed++)
+  assert.equal(calls[0][0],'/api/degradation/pelican')
+  assert.match(grid.innerHTML,/禁用静置/)
+  assert.match(galleryActions.innerHTML,/disabled>一键禁用异常（0）/)
+  assert.ok(grid.innerHTML.includes(`<img src="/api/degradation/artifacts/${digest}" loading="lazy"`))
+  assert.match(grid.innerHTML,/推理<b>—/)
+  assert.match(grid.innerHTML,/&lt;unsafe&gt;/)
+  assert.match(grid.innerHTML,/路径指令 26/)
+  assert.match(grid.innerHTML,/请求.* \/ medium/)
+  assert.equal(grid.innerHTML.match(/data-verdict=/g).length,3)
+  await button.onclick()
+  assert.deepEqual(calls[1].slice(0,2),['/api/slots/acc1/degradation/review','POST'])
+  assert.deepEqual(JSON.parse(calls[1][2]),{id:record.id,verdict:'suspect'})
+  assert.equal(refreshed,1)
+  assert.match(galleryActions.innerHTML,/一键禁用异常（1）/)
+  assert.match(grid.innerHTML,/data-verdict="suspect" aria-pressed="true"/)
+  record.svg_artifact_id='"><svg onload="bad">'
+  await openPelicans(data.slots,()=>refreshed++)
+  assert.doesNotMatch(grid.innerHTML,/<svg|<img|onload|data-verdict=/)
+}
+
+{
+  const {degradationReport,bindDegradationReport}=await import('../static/js/degradation.js')
+  const slots=['a','b','c','d'].map(slot=>({slot,canonical:slot,identity:slot,disabled:slot==='c'}))
+  const ranking=slots.slice(0,3).map(({slot})=>({slot,status:slot==='a'?'suspect':'high_risk'}))
+  const report={ranking,slots:[...ranking,{slot:'d',status:'normal'}],counts:{},recent:[]}
+  const account=name=>'测试 '+name
+  const html=degradationReport(report,account,slots)
+  assert.match(html,/一键禁用异常（2）/)
+  assert.match(html,/data-rest="c">已禁用 · 启用/)
+  assert.match(html,/data-rest="a">禁用静置/)
+  assert.match(degradationReport(report,account,slots.map(s=>({...s,disabled:true}))),/disabled>一键禁用异常（0）/)
+  const batch={},single=slots.map(s=>({dataset:{rest:s.slot}}))
+  const root={querySelector:()=>batch,querySelectorAll:()=>single}
+  const calls=[]
+  let refreshes=0,confirmed=false,question,conflict=false
+  const previous=globalThis.confirm
+  globalThis.confirm=text=>{question=text;return confirmed}
+  globalThis.fetch=async(url,options)=>{
+    calls.push([url,options.method,options.body && JSON.parse(options.body)])
+    if (url==='/api/routing/state') return {ok:true,json:async()=>({routingVersion:'fresh',
+      slots:slots.map(s=>({...s,activeLeaseCount:s.slot==='b'?1:0}))})}
+    if (conflict) return {ok:false,status:409,json:async()=>({error:'调度版本变化'})}
+    return {ok:true,json:async()=>({disabled:['a','b'],skipped:[]})}
+  }
+  bindDegradationReport(root,report,slots,account,()=>refreshes++)
+  assert.equal(calls.length,0)
+  await batch.onclick()
+  assert.match(question,/2 个槽位.*测试 a、测试 b（有活跃租约）/s)
+  assert.equal(calls.length,1)
+  assert.equal(refreshes,0)
+  confirmed=true
+  await batch.onclick()
+  assert.deepEqual(calls.at(-1),['/api/degradation/disable-batch','POST',{expectedRoutingVersion:'fresh',slots:['a','b']}])
+  await single[0].onclick()
+  assert.deepEqual(calls.at(-1),['/api/slots/a/disable','POST',{expectedRoutingVersion:'fresh'}])
+  await single[2].onclick()
+  assert.deepEqual(calls.at(-1),['/api/slots/c/enable','POST',{expectedRoutingVersion:'fresh'}])
+  assert.equal(refreshes,3)
+  conflict=true
+  await batch.onclick()
+  assert.match(messages.at(-1),/刷新后重新确认/)
+  assert.equal(refreshes,4)
+  assert.equal(calls.filter(c=>c[1]==='POST').length,4)
+  globalThis.confirm=previous
+}

@@ -2,6 +2,7 @@ import { $, accountLabels, api, btn, copy, expectedAccount, icon, localTime, loc
 import { availability, canReset, pinned, render, sortSlotsByQuota } from './cards.js'
 import { accountAgeDialog, accountNameDialog, activateDefault, autoBalanceDialog, balanceStatus, batchConfig, batchImport, config, confirmAction, deleteSlot,
   login, newSlot, renameSlot, accountMetaDialog, alertsDialog, trendDialog } from './dialogs.js'
+import { changeRest, openDegradation, openPelicans } from './degradation.js'
 import { openSessions } from './sessions.js'
 import { openMaintenance } from './maintenance.js'
 
@@ -36,6 +37,8 @@ function actions() {
   $('#actions').innerHTML = btn('auto','reset','清除首选与冷却','清除首选与冷却','ghost',!canReset(state))+
     btn('new','plus','新建槽位','新建槽位 (N)')+btn('import','login','批量导入登录','批量导入登录 (I)')+
     btn('all','refresh','刷新全部','刷新全部 (R)','primary')+
+    btn('canary-batch','layers','批量检测')+
+    btn('pelicans',null,'鹈鹕对比')+
     btn('sessions','layers','对话')+
     btn('maintenance','tune','维护与历史','维护与历史','ghost')+
     btn('privacy',privacy?'hide':'eye','隐私','隐私模式 (P)',privacy?'soft':'ghost',false,privacy)+
@@ -45,6 +48,7 @@ actions()
 $('#lens').innerHTML = icon('search')
 $('#quota-sort').innerHTML = icon('sort')+'按额度重排全部'
 $('#batch-config').innerHTML = icon('layers')+'批量配置'
+$('#batch-detection').innerHTML = icon('layers')+'批量检测'
 $('#metrics').innerHTML = '<div class="loading"></div>'
 $('#cards').innerHTML = '<div class="surface loading"></div>'.repeat(3)
 export function reload(refresh=false,announce=false) {
@@ -59,6 +63,11 @@ export function reload(refresh=false,announce=false) {
     $('#actions').classList.remove('busy')
   })
   return loading
+}
+// A request started before a routing edit may still contain the old state.
+async function reloadRouting() {
+  if (loading) await loading
+  return reload()
 }
 async function loadOverview(refresh) {
   syncStatus('正在同步账号…')
@@ -122,7 +131,9 @@ async function action(name,slot) {
   }
   if (name==='auto-balance') return autoBalanceDialog(state,reload)
   if (name==='alerts') return alertsDialog(reload)
-  if (name==='maintenance') return openMaintenance(state?.slots)
+  if (name==='canary-batch') return state ? openDegradation(state.slots,reloadRouting) : toast('请等待账号概览加载完成')
+  if (name==='pelicans') return state ? openPelicans(state.slots,reloadRouting) : toast('请等待账号概览加载完成')
+  if (name==='maintenance') return openMaintenance(state?.slots,reloadRouting)
   if (name==='sessions') return state ? openSessions(state.slots,slot) : toast('请等待账号概览加载完成')
   const account=accountLabels(state?.slots)
   if (name==='batch-config') return batchConfig(state,reload)
@@ -180,6 +191,7 @@ async function action(name,slot) {
   if (index<0) return
   const s={...state.slots[index],rank:index+1}
   const path='slots/'+s.canonical+'/'
+  if (name==='degradation') return openDegradation(state.slots,reloadRouting,s.canonical)
   if (name==='trend') return trendDialog(s)
   if (name==='copy') return copy(s.command)
   if (name==='account-name') return accountNameDialog(s,reload)
@@ -201,6 +213,7 @@ async function action(name,slot) {
     toast(slotLabel(s)+' 已刷新')
     return
   }
+  if (name==='enable' || name==='disable') return changeRest([{...s,disabled:name==='enable'}],accountLabels(state.slots),false,reloadRouting)
   if (name==='pin' && s.disabled) return
   const unpin=name==='pin' && pinned(s,state.preferred)
   const result=unpin ? await routing('routing/auto','POST',{clearCooldowns:false}) : await routing('slots/'+slot+'/'+name)

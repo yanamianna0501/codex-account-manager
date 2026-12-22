@@ -1,3 +1,4 @@
+import { degradationBadge } from './degradation.js'
 import { $, accountDisplayName, accountLabels, ageDetail, ageLabel, btn, displayAccountName, displayEmail, displayWorkspace, esc, icon, localDate, localTime,
   maskText, privacy, tick } from './ui.js'
 
@@ -294,6 +295,8 @@ function card(s,index,state,account) {
         ${primary?`<span class="slot-name purple" title="默认槽位 ~/.codex 受保护，禁止重命名或删除">${icon('lock')}默认 · ~/.codex</span>`:''}
         ${ageBadge(s)}
         ${alertBadge(s)}
+        ${degradationBadge(s.degradation)}
+        ${btn('degradation',null,'检测降智','查看鹈鹕图、人工判定与手动检测','ghost canary-action')}
         ${alias?`<span>${icon('lock')}目录别名</span>`:''}
         ${pin?`<span class="${waiting?'amber':'purple'}">${icon('pin')}首选${waiting?' · 暂不可用':' · 生效中'}</span>`:''}
         ${duplicateBadge(s,account)}
@@ -349,6 +352,7 @@ function fleetTools({slots,duplicateGroups=[],autoBalance={}}) {
   button.innerHTML = enabled ? '自动均衡 · '+esc(interval) : icon('clock')+'自动均衡'
   button.title = (strategy || '自动额度均衡')+' · 上次运行 '+(lastRunAt?localDate(lastRunAt):'尚未运行')
   $('#batch-config').disabled = !slots.length || slots.some(s=>!s.config)
+	$('#batch-detection').disabled = !slots.length
 }
 // Reuse unchanged cards on routing polls. Carry disclosure and keyboard
 // state across a replacement when a lease, preference or rank changed.
@@ -408,7 +412,7 @@ export function render(state,live=false) {
     const [status]=health(s)
     const logged=s.loggedIn===false ? '尚未登录' : s.loggedIn===true ? '已登录' : ''
     const tags=s.accountMeta?.tags || [], note=s.accountMeta?.note || ''
-    return (!filter || status===filter || categories[status]===filter) && (!selectedTag || tags.includes(selectedTag)) &&
+    return (!filter || status===filter || categories[status]===filter || filter==='degradation-'+(s.degradation?.status||'insufficient')) && (!selectedTag || tags.includes(selectedTag)) &&
       [s.slot,s.canonical,...(s.aliases || []),displayAccountName(s),displayEmail(s),displayWorkspace(s),status,s.availability,logged,s.account?.planType,...tags,note].map(v=>privacy?maskText(v):v).join(' ').toLowerCase().includes(query)
   })
   $('#count').textContent = shown.length

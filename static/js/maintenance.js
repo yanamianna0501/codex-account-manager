@@ -1,3 +1,4 @@
+import { bindDegradationReport, degradationReport, openPelicans } from './degradation.js'
 import { $, accountLabels, api, esc, localDate, privacy, maskText, toast } from './ui.js'
 
 function dispatchReport(data,account) {
@@ -17,12 +18,12 @@ function dispatchReport(data,account) {
 }
 
 
-export async function openMaintenance(slots) {
-  const account=accountLabels(slots,true)
+export async function openMaintenance(slots,reload) {
+  let account=accountLabels(slots,true)
   const modal=$('#modal')
   modal.className='drawer'
   modal.innerHTML=`<form><div class="dialog-head"><h2 id="modal-title">维护与历史</h2><button type="button" data-close>×</button></div>
-    <div class="body"><div class="tabs maintenance-tabs">${['未关联记录','切换记录','均衡日志','租约诊断','Dispatch 日志'].map((x,i)=>`<button type="button" data-tab="${i}" class="${i?'ghost':'selected'}">${x}</button>`).join('')}</div><section id="maintenance-content"><p>正在读取…</p></section></div></form>`
+    <div class="body"><div class="tabs maintenance-tabs">${['未关联记录','切换记录','均衡日志','租约诊断','Dispatch 日志','降智诊断'].map((x,i)=>`<button type="button" data-tab="${i}" class="${i?'ghost':'selected'}">${x}</button>`).join('')}</div><section id="maintenance-content"><p>正在读取…</p></section></div><div class="dialog-toasts" role="status"></div></form>`
   modal.showModal()
   modal.querySelector('[data-close]').onclick=()=>modal.close()
   const content=modal.querySelector('#maintenance-content')
@@ -32,9 +33,19 @@ export async function openMaintenance(slots) {
     modal.querySelectorAll('[data-tab]').forEach((b,i)=>b.className=i===n?'selected':'ghost')
     content.textContent='正在读取…'
     try {
-      const d=await api('maintenance/'+['orphans','switch-journal','auto-balance-history','leases','dispatch-logs'][n])
+      const d=await api('maintenance/'+['orphans','switch-journal','auto-balance-history','leases','dispatch-logs','degradation'][n])
       if (revision!==current) return
-      if(n===4) { content.innerHTML=dispatchReport(d,account) }
+      if(n===5) {
+        content.innerHTML='<button type="button" data-pelicans>鹈鹕对比</button>'+degradationReport(d,account,slots)
+        bindDegradationReport(content,d,slots,account,async()=>{
+          const latest=await reload()
+          if (latest?.slots) slots=latest.slots
+          account=accountLabels(slots,true)
+          if (current===revision && content.isConnected) await load(n)
+        })
+        content.querySelector('[data-pelicans]').onclick=()=>openPelicans(slots,reload)
+      }
+      else if(n===4) { content.innerHTML=dispatchReport(d,account) }
       else if(n===0){ const rows=d.entries||[]; content.innerHTML=`${d.warning?`<aside>${esc(d.warning)}</aside>`:''}<div class="line">${rows.length} 条历史记录 <button type="button" id="export-orphans">导出 JSON</button></div><div class="maintenance-list">${rows.map((r,i)=>`<label class="choice"><input type="checkbox" value="${esc(r.accountRef)}"> <span><b>${esc(r.accountRef)}</b> ${esc(privacy?maskText(r.name):r.name)}<small>${esc((r.sources||[]).join(' · '))}${r.note?' · 有备注':''}</small></span></label>`).join('')||'<p>没有未关联记录</p>'}</div><button type="button" id="delete-orphans" class="danger">删除选中记录</button>`
         modal.querySelector('#export-orphans').onclick=()=>{const blob=new Blob([JSON.stringify(rows,null,2)],{type:'application/json'});const a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download='codex-account-orphans.json';a.click();URL.revokeObjectURL(a.href)}
         modal.querySelector('#delete-orphans').onclick=async()=>{const refs=[...modal.querySelectorAll('.maintenance-list input:checked')].map(x=>x.value);if(!refs.length)return toast('请先选择记录',true);if(!confirm('确认删除选中的历史记录？'))return;await api('maintenance/orphans/delete','POST',{accountRefs:refs});toast('历史记录已删除');load(0)}

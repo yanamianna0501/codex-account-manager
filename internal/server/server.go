@@ -103,6 +103,10 @@ func send(w http.ResponseWriter, r *http.Request, status int, content string, da
 	hdr.Set("Cross-Origin-Resource-Policy", "same-origin")
 	hdr.Set("X-Frame-Options", "DENY")
 	hdr.Set("Content-Security-Policy", "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'")
+	if content == "image/svg+xml" && strings.HasPrefix(r.URL.Path, "/api/degradation/artifacts/") {
+		hdr.Set("Content-Security-Policy", "sandbox; default-src 'none'")
+		hdr.Set("Cache-Control", "private, max-age=3600")
+	}
 	w.WriteHeader(status)
 	if r.Method != "HEAD" {
 		w.Write(data)
@@ -159,6 +163,14 @@ func (h Handler) route(w http.ResponseWriter, r *http.Request) (M, int, error) {
 		send(w, r, 200, types[path.Ext(url)], raw)
 		return nil, 0, nil
 	}
+	if id, ok := strings.CutPrefix(url, "/api/degradation/artifacts/"); ok && method == "GET" {
+		raw, e := h.Service.PelicanArtifact(id)
+		if e != nil {
+			return nil, 0, e
+		}
+		send(w, r, 200, "image/svg+xml", raw)
+		return nil, 0, nil
+	}
 	body := M{}
 	var e error
 	if method != "GET" {
@@ -207,6 +219,8 @@ func value(m M, k, def string) string {
 	return def
 }
 
+var degradationJob = regexp.MustCompile(`^/api/degradation/jobs/([a-f0-9]{32})(/cancel)?$`)
+
 var session = regexp.MustCompile(`^/api/login-sessions/([\w-]+)(/cancel)?$`)
 
 func (h Handler) api(method, url string, b M, refresh bool) (M, error) {
@@ -223,6 +237,29 @@ func (h Handler) api(method, url string, b M, refresh bool) (M, error) {
 		return svc.RoutingState()
 	case "GET /api/overview":
 		return svc.Overview(refresh, "", false)
+	case "GET /api/maintenance/degradation":
+		return svc.Degradation("")
+	case "GET /api/degradation/pelican":
+		return svc.Pelicans()
+	case "GET /api/degradation/settings":
+		return svc.DegradationSettings(nil)
+	case "PUT /api/degradation/settings":
+		return svc.DegradationSettings(b)
+	case "POST /api/degradation/disable-batch":
+		raw, _ := b["slots"].([]any)
+		if len(raw) > 100 {
+			return nil, wire.Bad("一次最多禁用 100 个槽位")
+		}
+		if _, ok := b["disabled"]; ok {
+			return nil, wire.Bad("此接口仅支持禁用，请勿传入 disabled")
+		}
+		list, e := dispatch.Names(raw)
+		if e != nil {
+			return nil, e
+		}
+		return st.DisableSlots(list, version)
+	case "POST /api/degradation/batch":
+		return svc.StartCanary("", b)
 	case "GET /api/alerts":
 		return svc.Alerts(), nil
 	case "PUT /api/alerts":
@@ -295,6 +332,14 @@ func (h Handler) api(method, url string, b M, refresh bool) (M, error) {
 			return nil, e
 		}
 		return nil, st.Reset(clear, version)
+	}
+	if m := degradationJob.FindStringSubmatch(url); m != nil {
+		if method == "GET" && m[2] == "" {
+			return svc.CanaryJob(m[1], false)
+		}
+		if method == "POST" && m[2] != "" {
+			return svc.CanaryJob(m[1], true)
+		}
 	}
 	if m := session.FindStringSubmatch(url); m != nil {
 		if method == "GET" && m[2] == "" {
@@ -405,6 +450,12 @@ func (h Handler) api(method, url string, b M, refresh bool) (M, error) {
 		return st.SetDisabled(slot, action == "disable", version)
 	case "POST cooldown/clear":
 		return nil, st.Clear(slot, version)
+	case "GET degradation":
+		return svc.Degradation(slot)
+	case "POST degradation/review":
+		return svc.ReviewPelican(slot, b)
+	case "POST degradation/probe":
+		return svc.StartCanary(slot, b)
 	case "GET quota-history":
 		return svc.QuotaHistory(slot, wire.Str(b["range"]))
 	case "GET config":

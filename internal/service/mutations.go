@@ -2,6 +2,7 @@ package service
 
 import (
 	"errors"
+	"log"
 	"math"
 	"os"
 	"path/filepath"
@@ -215,10 +216,10 @@ func (s *Service) Activate(slot, mode string, restart bool, expected ...AccountR
 	defer s.mu.Unlock()
 	s.wait("acc1")
 	s.wait(slot)
-	if e := s.switchLocked(slot, mode, source, target); e != nil {
+	result := M{"ok": true, "slot": slot, "mode": mode, "primary": "acc1", "daemonRestarted": false, "daemonNote": nil}
+	if e := s.switchLocked(slot, mode, source, target, result); e != nil {
 		return nil, e
 	}
-	result := M{"ok": true, "slot": slot, "mode": mode, "primary": "acc1", "daemonRestarted": false, "daemonNote": nil}
 	if restart {
 		if rpc.Restart(s.ctx, s.P.Slot("acc1"), s.P.Bin) {
 			result["daemonRestarted"] = true
@@ -229,7 +230,7 @@ func (s *Service) Activate(slot, mode string, restart bool, expected ...AccountR
 	return result, nil
 }
 
-func (s *Service) switchLocked(slot, mode string, source, target *job) error {
+func (s *Service) switchLocked(slot, mode string, source, target *job, result M) error {
 	l, e := s.State.Lock()
 	if e != nil {
 		return e
@@ -288,6 +289,18 @@ func (s *Service) switchLocked(slot, mode string, source, target *job) error {
 			_ = tx.Record("failed", "")
 		}
 		return e
+	}
+	if mode == "swap" {
+		warnings, err := s.State.SwapSlotStateLocked(slot, "acc1")
+		if err != nil {
+			journalErr := finalizeSwitch(tx.Record)
+			log.Printf("routing state swap failed (%T), journal finalization failed=%t", err, journalErr != nil)
+			return &wire.Error{Status: 500, Message: "登录凭据已切换，但禁用/首选状态同步失败。请先核对两个账号，切勿直接重试 swap。",
+				Details: M{"committed": true, "phase": "routing_state_swap_failed"}}
+		}
+		if len(warnings) > 0 {
+			result["warnings"] = warnings
+		}
 	}
 	return finalizeSwitch(tx.Record)
 }

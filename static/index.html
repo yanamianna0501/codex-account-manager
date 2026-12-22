@@ -20,6 +20,7 @@
   <main class="wrap">
     <div class="heading"><h2>账号概览</h2><span class="sub" id="sync" role="status">正在连接本地服务…</span></div>
     <aside id="notice" hidden></aside>
+    <aside id="canary-progress" class="line" role="status" hidden></aside>
     <aside id="dup-banner" class="dup-banner" role="status" hidden></aside>
     <section class="surface metrics" id="metrics" aria-label="账号统计"></section>
     <div class="heading fleet">
@@ -37,6 +38,7 @@
         <button type="button" id="alerts" data-action="alerts">额度告警</button>
         <button type="button" id="auto-balance" data-action="auto-balance" disabled>自动均衡</button>
         <button type="button" id="batch-config" data-action="batch-config" disabled>批量配置</button>
+        <button type="button" id="batch-detection" data-action="canary-batch" disabled>批量检测</button>
       </div>
       <div class="filters">
         <label class="search"><span id="lens"></span><input id="search" type="search" placeholder="显示名、邮箱或工作区" aria-label="搜索账号"></label>
@@ -44,6 +46,8 @@
           <option value="">全部状态</option><option>就绪</option><option>冷却中</option>
           <option>已禁用</option><option>未登录</option><option>额度受限</option><option>状态未知</option>
           <option>额度耗尽</option><option>额度未知</option><option>离线快照</option><option>数据过期</option>
+          <option value="degradation-normal">降智诊断正常</option><option value="degradation-suspect">降智可疑</option><option value="degradation-high_risk">降智高风险</option>
+          <option value="degradation-insufficient">数据不足</option>
         </select>
         <select id="tag-filter" aria-label="按标签筛选"><option value="">全部标签</option></select>
       </div>

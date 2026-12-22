@@ -532,3 +532,107 @@ func TestExhaustedPinKeepsIntentAcrossBalance(t *testing.T) {
 	tk.Equal(t, b["lastOrder"], d["order"])
 	tk.Equal(t, tk.Text(t, s.State.Pref), "acc3\n")
 }
+
+func routingFixture(t *testing.T) *Service {
+	t.Helper()
+	s := fixture(t)
+	for _, n := range []string{"acc1", "acc2"} {
+		tk.Empty(t, filepath.Join(s.P.Slot(n), "auth.json"), 3)
+	}
+	_, err := s.State.Inventory()
+	tk.Must(t, err)
+	return s
+}
+
+func TestActivateRoutingState(t *testing.T) {
+	const keep = "# keep\n acc3 # untouched\n\n"
+	for _, tc := range []struct{ mode, disabled, wantDisabled, pref, wantPref string }{
+		{"swap", "acc1\n", "acc2\n", "acc1", "acc2"},
+		{"swap", "acc2\n", "acc1\n", "acc2", "acc1"},
+		{"swap", "acc1\nacc2\n", "acc1\nacc2\n", "acc3", "acc3"},
+		{"swap", "", "", "acc3", "acc3"},
+		{"copy", "acc2\n", "acc2\n", "acc2", "acc2"},
+	} {
+		t.Run(tc.mode+"-"+tc.pref, func(t *testing.T) {
+			s := routingFixture(t)
+			st := s.State
+			tk.Write(t, st.Disabled, keep+tc.disabled)
+			tk.Write(t, st.Pref, tc.pref+"\n")
+			cd := func(name string) string { return filepath.Join(st.Cooldowns, name) }
+			id := func(name string) string { return paths.Key(s.P.Slot(name)) }
+			record := func(name, category string) string {
+				return fmt.Sprintf(`{"category":%q,"identity":%q,"recorded_ns":1782197001123456789,"schema_version":2,"slot":%q,"until":9999999999}`, category, id(name), name)
+			}
+			a, b := "acc1", "acc2"
+			tk.Write(t, cd(a), "9999999999\n123\n")
+			tk.Write(t, cd("acc3"), "9999999998\n456\n")
+			tk.Write(t, cd(id(a)+".json"), record(a, "hard_auth"))
+			tk.Write(t, cd(id(b)+".json"), record(b, "soft_quota"))
+			_, err := s.Activate("acc2", tc.mode, false)
+			tk.Must(t, err)
+			tk.Equal(t, tk.Text(t, st.Disabled), keep+tc.wantDisabled)
+			tk.Equal(t, tk.Text(t, st.Pref), tc.wantPref+"\n")
+			if tc.mode == "swap" {
+				a, b = b, a
+			}
+			tk.Equal(t, tk.Text(t, cd(a)), "9999999999\n123\n")
+			tk.Equal(t, paths.Exists(cd(b)), false)
+			tk.Equal(t, tk.Text(t, cd("acc3")), "9999999998\n456\n")
+			tk.Equal(t, tk.Text(t, cd(id(a)+".json")), record(a, "hard_auth"))
+			tk.Equal(t, tk.Text(t, cd(id(b)+".json")), record(b, "soft_quota"))
+		})
+	}
+}
+
+func TestSwapRoutingAliasesAndEnv(t *testing.T) {
+	s := routingFixture(t)
+	tk.Link(t, s.P.Slot("acc1"), s.P.Slot("main"))
+	tk.Link(t, s.P.Slot("acc2"), s.P.Slot("work"))
+	s.State.P.Disabled = "main"
+	tk.Write(t, s.State.Disabled, "work # alias\nacc2\nacc3")
+	tk.Write(t, s.State.Pref, "main\n")
+	cd := func(n string) string { return filepath.Join(s.State.Cooldowns, n) }
+	tk.Write(t, cd("work"), "9999999999\n123\n")
+	tk.Write(t, cd("acc2"), "9999999999\n100\n")
+	tk.Write(t, cd("acc1"), "9999999998\n101\n")
+	result, err := s.Activate("acc2", "swap", false)
+	tk.Must(t, err)
+	tk.Equal(t, strings.Contains(fmt.Sprint(result["warnings"]), "CODEX_DISABLED"), true)
+	tk.Equal(t, tk.Text(t, s.State.Disabled), "acc3\nacc1\n")
+	tk.Equal(t, tk.Text(t, s.State.Pref), "acc2\n")
+	tk.Equal(t, tk.Text(t, cd("acc1")), "9999999999\n123\n")
+	tk.Equal(t, tk.Text(t, cd("acc2")), "9999999998\n101\n")
+	tk.Equal(t, paths.Exists(cd("work")), false)
+}
+
+func TestSwapRoutingFailureIsCommitted(t *testing.T) {
+	s := routingFixture(t)
+	tk.Write(t, s.State.Disabled, "acc2\n")
+	tk.Must(t, os.Mkdir(s.State.Pref, 0700))
+	_, err := s.Activate("acc2", "swap", false)
+	tk.Code(t, err, 500)
+	tk.Equal(t, err.(*wire.Error).Details, M{"committed": true, "phase": "routing_state_swap_failed"})
+	tk.Equal(t, err.Error(), "登录凭据已切换，但禁用/首选状态同步失败。请先核对两个账号，切勿直接重试 swap。")
+	tk.Equal(t, tk.Text(t, s.State.Disabled), "acc2\n")
+	cutoffs, _, err := s.records.Snapshot()
+	tk.Must(t, err)
+	for _, n := range []string{"acc1", "acc2"} {
+		tk.Equal(t, cutoffs[n] > 0 && !math.IsInf(cutoffs[n], 1), true)
+	}
+}
+
+func TestSwapSingleIdentityCooldown(t *testing.T) {
+	s := routingFixture(t)
+	id := func(n string) string { return paths.Key(s.P.Slot(n)) }
+	cd := func(n string) string { return filepath.Join(s.State.Cooldowns, id(n)+".json") }
+	record := func(n string) string {
+		return fmt.Sprintf(`{"generation":9007199254740993,"identity":%q,"schema_version":2,"slot":%q,"until":9999999999}`, id(n), n)
+	}
+	tk.Write(t, cd("acc2"), record("acc2"))
+	tk.Write(t, cd("acc3"), record("acc3"))
+	_, err := s.Activate("acc2", "swap", false)
+	tk.Must(t, err)
+	tk.Equal(t, paths.Exists(cd("acc2")), false)
+	tk.Equal(t, tk.Text(t, cd("acc1")), record("acc1"))
+	tk.Equal(t, tk.Text(t, cd("acc3")), record("acc3"))
+}

@@ -19,7 +19,7 @@ const maxSidecar = 64 << 10
 
 // paths.Open also rejects symlinks, hardlinks, non-regular files and
 // replacements between inspection and open. Never open the worker's .log.
-func readSidecar(path string) (M, error) {
+func sidecarBytes(path string) ([]byte, error) {
 	info, err := os.Lstat(path)
 	if err != nil {
 		return nil, err
@@ -39,6 +39,14 @@ func readSidecar(path string) (M, error) {
 	b, err := io.ReadAll(io.LimitReader(f, maxSidecar+1))
 	if err != nil || len(b) > maxSidecar {
 		return nil, os.ErrInvalid
+	}
+	return b, nil
+}
+
+func readSidecar(path string) (M, error) {
+	b, err := sidecarBytes(path)
+	if err != nil {
+		return nil, err
 	}
 	var data M
 	if wire.Decode(bytes.NewReader(b), &data) != nil || data == nil {

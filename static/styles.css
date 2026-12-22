@@ -479,3 +479,51 @@ dialog.sessions-drawer { width:min(820px,100vw) }
   .session-filters { grid-template-columns:minmax(0,1fr) auto }
   .session-row { padding:12px }
 }
+
+/* Passive diagnostics and manual Canary jobs */
+.flags .canary-action { margin-left:0; color:var(--violet) }
+.flags .degradation-badge { white-space:nowrap }
+#canary-progress { background:var(--tint); color:var(--violet); gap:8px; padding:10px 14px; margin-block:12px }
+dialog.diagnostic-drawer { width:min(730px,100vw) }
+.diagnosis { display:grid; gap:12px; min-width:0; padding-block:16px; border-bottom:1px solid var(--line) }
+.diagnosis:first-child { padding-top:0 }
+.diagnosis ul { margin:0; padding-left:20px; color:var(--secondary) }
+.diagnosis summary { color:var(--violet); cursor:pointer }
+.diagnosis .dispatch-table { margin:6px 0 0 }
+.diagnosis progress { accent-color:var(--accent); width:100% }
+.diagnosis [data-save] { margin-top:12px }
+.diagnostic-grid,.canary-slots { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(210px,100%),1fr)); gap:10px }
+.diagnostic-grid label { display:grid; gap:4px; color:var(--secondary); font-size:12px }
+.canary-slots { max-height:26vh; overflow:auto; background:var(--tint); border-radius:10px; padding:14px }
+.canary-slots .toggle { margin:0; gap:8px; align-items:center; min-width:0; flex-wrap:wrap }
+.canary-slots input { flex:none }
+.batch-budget { display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap; margin:4px 0 2px }
+.batch-quick { display:flex; gap:6px; flex-wrap:wrap }
+.batch-quick button { padding:5px 9px; font-size:12px; color:var(--secondary) }
+.batch-slot-name { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; min-width:0 }
+.batch-slot-hint { color:var(--amber); flex-basis:100%; padding-left:26px; margin-top:-4px }
+.canary-slots .degradation-badge { margin-left:auto; font-size:11px; padding:3px 6px }
+
+/* Pelican drawings share a neutral white canvas in both themes. */
+dialog.pelican-dialog { width:min(1420px,96vw); max-width:96vw }
+.pelican-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(308px,100%),1fr)); gap:16px; margin-top:16px }
+.pelican-card { display:flex; flex-direction:column; border-radius:14px; overflow:hidden; background:var(--surface); border:1px solid var(--edge); min-width:0 }
+.pelican-art { display:grid; grid-template:minmax(0,1fr) / minmax(0,1fr); place-items:center; aspect-ratio:4/3; width:100%; max-height:50vh; overflow:hidden; background:#fff; color:#59617a; border-bottom:1px solid var(--edge) }
+.pelican-art img { width:100%; height:100%; object-fit:contain; min-height:0; min-width:0 }
+.pelican-info { display:flex; flex-direction:column; flex:1; padding:15px; gap:9px; font-variant-numeric:tabular-nums }
+.pelican-info .badge { flex:none }
+.pelican-info small { line-height:1.65; color:var(--secondary) }
+.pelican-stats,.pelican-review { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:6px }
+.pelican-stats { padding:10px; background:var(--tint); border-radius:9px; text-align:center; font-size:12px; color:var(--secondary) }
+.pelican-stats b { display:block; color:var(--text); font-size:15px; margin-top:3px }
+.pelican-review { margin-top:auto; padding-top:4px }
+.pelican-review button { font-size:12px; padding:6px 2px; min-width:0 }
+.pelican-review [aria-pressed=true] { background:var(--tint); border-color:var(--violet); color:var(--violet) }
+@media (max-width:680px) {
+  .pelican-dialog .body,.pelican-info { padding:12px }
+  .pelican-grid { gap:12px }
+}
+
+.pelican-dialog .dialog-head,.diagnosis .line { flex-wrap:wrap }
+.pelican-dialog .dialog-head h2 { margin-right:auto }
+[data-rest],[data-rest-batch] { white-space:nowrap; font-size:12px; padding:6px 10px }

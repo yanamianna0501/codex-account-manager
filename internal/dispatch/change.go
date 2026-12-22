@@ -1,6 +1,7 @@
 package dispatch
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -174,10 +175,7 @@ func (s State) SetDisabled(slot string, off bool, expected ...string) (M, error)
 	}
 	still := !off && slices.ContainsFunc(env, matches)
 	if off {
-		if out.Len() > 0 && !strings.HasSuffix(out.String(), "\n") {
-			out.WriteByte('\n')
-		}
-		out.WriteString(target + "\n")
+		appendDisabled(&out, target)
 	}
 	if e = paths.Write(s.Disabled, out.String()); e != nil {
 		return nil, e
@@ -188,6 +186,197 @@ func (s State) SetDisabled(slot string, off bool, expected ...string) (M, error)
 		}
 	}
 	return M{"disabled": off || still, "disabledByEnv": still}, nil
+}
+
+// SwapSlotStateLocked runs after the credential swap, under the caller's state.flock.
+func (s State) SwapSlotStateLocked(slot, primary string) ([]string, error) {
+	a, b := s.key(slot), s.key(primary)
+	if a == "" || b == "" || a == b {
+		return nil, os.ErrInvalid
+	}
+	other := map[string]string{a: primary, b: slot}
+	c := Change{writes: map[string]string{}}
+	env, err := tokens(s.P.Disabled)
+	if err != nil || slices.ContainsFunc(env, func(n string) bool { return other[s.key(n)] != "" }) {
+		c.warnings = append(c.warnings, "CODEX_DISABLED 仍按原槽位生效，请核对启动环境中的禁用设置。")
+	}
+
+	for _, path := range []string{s.Disabled, s.Pref} {
+		if _, err := paths.Regular(path); err != nil {
+			return nil, err
+		}
+	}
+	rows, err := entries(s.Disabled)
+	if err != nil {
+		return nil, err
+	}
+	var out strings.Builder
+	moved := map[string]bool{}
+	for _, row := range rows {
+		if dest := other[s.key(row.name)]; dest != "" {
+			moved[dest] = true
+		} else {
+			out.WriteString(row.line)
+		}
+	}
+	if moved[slot] != moved[primary] {
+		if moved[slot] {
+			appendDisabled(&out, slot)
+		} else {
+			appendDisabled(&out, primary)
+		}
+		c.writes[s.Disabled] = out.String()
+	}
+	pref, err := s.preferred()
+	if err != nil {
+		return nil, err
+	}
+	if dest := other[s.key(pref)]; dest != "" {
+		c.writes[s.Pref] = dest + "\n"
+	}
+	if err := s.swapCooldowns(&c, other); err != nil {
+		return nil, err
+	}
+	warnings, err := c.Commit()
+	if err != nil {
+		return nil, errors.Join(err, c.Rollback())
+	}
+	return warnings, nil
+}
+
+func (s State) swapCooldowns(c *Change, other map[string]string) error {
+	// V2 embeds the directory identity. readSidecar uses json.Number, so
+	// recorded_ns and any additional numeric fields survive the rewrite.
+	var sources []string
+	for id, dest := range other {
+		path := filepath.Join(s.Cooldowns, id+".json")
+		data, err := readSidecar(path)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if wire.Num(data["schema_version"]) != 2 || data["identity"] != id || !paths.Valid(wire.Str(data["slot"])) || !safeNumber(data["until"]) {
+			return os.ErrInvalid
+		}
+		target := s.key(dest)
+		if target == id || other[target] == "" {
+			return os.ErrInvalid
+		}
+		data["identity"], data["slot"] = target, dest
+		raw, err := json.Marshal(data)
+		if err != nil {
+			return err
+		}
+		if len(raw) > maxSidecar {
+			return os.ErrInvalid
+		}
+		c.writes[filepath.Join(s.Cooldowns, target+".json")] = string(raw)
+		sources = append(sources, path)
+	}
+
+	// Legacy files can use aliases. Keep the effective longest cooldown,
+	// breaking ties by recorded time as Snapshot does.
+	files, err := os.ReadDir(s.Cooldowns)
+	if err != nil {
+		return err
+	}
+	for _, f := range files {
+		dest := other[s.key(f.Name())]
+		if dest == "" || paths.CredentialName(f.Name()) {
+			continue
+		}
+		path := filepath.Join(s.Cooldowns, f.Name())
+		raw, err := paths.ReadRequired(path)
+		if err != nil {
+			return err
+		}
+		target := filepath.Join(s.Cooldowns, dest)
+		prev := c.writes[target]
+		_, stamp, _ := strings.Cut(raw, "\n")
+		_, oldStamp, _ := strings.Cut(prev, "\n")
+		until, oldUntil := cooldownTime(raw), cooldownTime(prev)
+		if until <= 0 {
+			return os.ErrInvalid
+		}
+		if until > oldUntil || until == oldUntil && cooldownTime(stamp) > cooldownTime(oldStamp) {
+			c.writes[target] = raw
+		}
+		sources = append(sources, path)
+	}
+	for _, path := range sources {
+		if _, replaced := c.writes[path]; !replaced {
+			c.removals = append(c.removals, path)
+		}
+	}
+	return nil
+}
+
+func appendDisabled(out *strings.Builder, target string) {
+	if out.Len() > 0 && !strings.HasSuffix(out.String(), "\n") {
+		out.WriteByte('\n')
+	}
+	out.WriteString(target + "\n")
+}
+
+// DisableSlots only appends new identities. Preserve existing aliases and comments
+// verbatim, even if the request includes a slot that is already disabled.
+func (s State) DisableSlots(slots []string, version string) (M, error) {
+	if len(slots) == 0 || len(slots) > 100 {
+		return nil, wire.Bad("请提供 1 至 100 个槽位")
+	}
+	for _, slot := range slots {
+		if e := paths.Validate(slot); e != nil {
+			return nil, e
+		}
+	}
+	if version == "" {
+		return nil, wire.Bad("请提供调度版本")
+	}
+	l, e := s.Lock(version)
+	if e != nil {
+		return nil, e
+	}
+	defer l.Close()
+	off, e := s.disabled()
+	if e != nil {
+		return nil, e
+	}
+	added, skipped := []string{}, []string{}
+	for _, slot := range slots {
+		target := s.canonical(slot)
+		id := s.key(target)
+		if id == "" {
+			return nil, wire.Bad("槽位不存在")
+		}
+		if off[slot] || off[target] || off["#"+id] {
+			skipped = append(skipped, slot)
+			continue
+		}
+		off["#"+id] = true
+		added = append(added, target)
+	}
+	if len(added) > 0 {
+		raw, e := paths.Read(s.Disabled)
+		if e != nil {
+			return nil, e
+		}
+		var out strings.Builder
+		out.WriteString(raw)
+		for _, target := range added {
+			appendDisabled(&out, target)
+		}
+		if e = paths.Write(s.Disabled, out.String()); e != nil {
+			return nil, e
+		}
+		state, e := s.Snapshot(false)
+		if e != nil {
+			return nil, e
+		}
+		version = wire.Str(state["routingVersion"])
+	}
+	return M{"disabled": added, "skipped": skipped, "routingVersion": version, "changed": len(added) > 0}, nil
 }
 
 var modelRE = regexp.MustCompile(`^[a-zA-Z0-9._:/-]{1,128}$`)

@@ -164,6 +164,7 @@ func (s *Service) Sessions(slot, archived, query, cursor string, limit int) (M, 
 	if slot == "" {
 		slices.SortStableFunc(items, func(a, b M) int { return cmp.Compare(wire.Num(b["updatedAt"]), wire.Num(a["updatedAt"])) })
 	}
+	s.tagSessionAnomalies(items)
 	return M{"items": items, "errors": errs, "nextCursor": next}, nil
 }
 
